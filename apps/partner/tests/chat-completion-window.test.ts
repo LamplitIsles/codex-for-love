@@ -234,3 +234,49 @@ test('a history read cannot cross a Store replacement with the same session ID',
     await assert.rejects(pending, /session changed|Wrong session/);
   } finally { release(); await pending.catch(() => {}); }
 });
+
+test('sync subscription retries a raced backend refresh when reply settles during the read', async () => {
+  let emit!: (event: { type: 'change' | 'reply-settled' }) => void;
+  let armed = false, entered!: () => void, release!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const partner = {
+    async sharedImageLimits() { return false; }, async sharedFileLimits() { return false; },
+    async snapshot() {
+      if (armed) { armed = false; entered(); await gate; throw new Error('Chat projection changed during read'); }
+      return { sessionId: 'fixture-session', name: 'Mica', cancellable: [], context: null, lifecycle: { latest: null }, hasMore: false, before: null, messages: [], results: [] };
+    },
+    streamingReply() { return undefined; }, replyCompletion() { return undefined; },
+    subscribeChat(listener: typeof emit) { emit = listener; return () => {}; },
+  } as unknown as Partner;
+  const backend = backendFor(partner); let errors = 0, updates = 0, updated!: () => void;
+  const refresh = new Promise<void>(resolve => { updated = resolve; });
+  const subscription = backend.subscribeSync(change => {
+    if (change.type === 'error') errors++;
+    if (change.type === 'update') { updates++; updated(); }
+  });
+  try {
+    await backend.readSync(); armed = true; emit({ type: 'change' }); await reading;
+    emit({ type: 'reply-settled' }); release(); await refresh;
+    assert.equal(errors, 0); assert.equal(updates, 1);
+  } finally { release(); subscription.close(); }
+});
+
+test('Web subscription still suppresses reply-settled refreshes', async () => {
+  let emit!: (event: { type: 'reply-settled' }) => void, snapshots = 0;
+  const partner = {
+    async sharedImageLimits() { return false; }, async sharedFileLimits() { return false; },
+    async snapshot() { snapshots++; return { sessionId: 'fixture-session', name: 'Mica', cancellable: [], context: null,
+      lifecycle: { latest: null }, hasMore: false, before: null, messages: [], results: [] }; },
+    streamingReply() { return undefined; }, replyCompletion() { return undefined; },
+    subscribeChat(listener: typeof emit) { emit = listener; return () => {}; },
+  } as unknown as Partner;
+  const backend = backendFor(partner); let updates = 0;
+  const subscription = backend.subscribe(change => { if (change.type === 'update') updates++; });
+  try {
+    await backend.read(); await new Promise(resolve => setTimeout(resolve, 20));
+    const before = snapshots, previousUpdates = updates;
+    emit({ type: 'reply-settled' }); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(snapshots, before); assert.equal(updates, previousUpdates);
+  } finally { subscription.close(); }
+});

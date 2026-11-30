@@ -9,7 +9,7 @@ import { voiceMessageId } from './conversation-media.ts';
 import { historyCursor, readHistorySync, HistoryProjectionMismatch } from './history-sync.ts';
 import { type HistoryIndexInput, type HistoryIndexState } from './store.ts';
 
-type HistoryProjection = { record: Omit<HistorySyncRecord, 'orderKey'>; stable: string };
+type HistoryProjection = { record: Omit<HistorySyncRecord, 'orderKey'>; syncRecord: Omit<HistorySyncRecord, 'orderKey'>; stable: string };
 type HistoryManager = { session: string; ready: Promise<void>; state?: HistoryIndexState; listeners: Set<() => void>; repair(): Promise<void>; project(turnIds: readonly string[], messageIds?: ReadonlySet<string>): Promise<HistoryProjection[]> };
 const histories = new WeakMap<Partner['historyStore'], HistoryManager>();
 function stableJson(value: unknown): string {
@@ -18,12 +18,13 @@ function stableJson(value: unknown): string {
   return JSON.stringify(normalize(value));
 }
 
-export function createCodexChatBackend(partner: Partner, authorize: () => Promise<boolean> = async () => true, conversationSearch?: ConversationSearch, authorizeCommit?: () => boolean): ChatBackend {
+export type SyncChatBackend = ChatBackend & { readSync(signal?: AbortSignal): Promise<ChatView>; historySyncForSync: ChatBackend['historySync']; subscribeSync: ChatBackend['subscribe'] };
+export function createCodexChatBackend(partner: Partner, authorize: () => Promise<boolean> = async () => true, conversationSearch?: ConversationSearch, authorizeCommit?: () => boolean): SyncChatBackend {
   const cursors = panelCursors();
   const scope = Symbol('partner chat session');
   let changed: ((change: ChatChange) => void) | undefined;
   let current: ChatView | undefined;
-  let dirty = false, running = false, closed = false;
+  let dirty = false, running = false, closed = false, syncSubscription = false;
   let waitingReply: string | undefined;
   let waitingChanged = false;
   const latest = new Map<string, { turnId: string; text: string; textState: 'streaming' | 'complete' }>();
@@ -34,7 +35,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
     const snapshot = await partner.snapshot({}, false, selectedTurns);
     const visible = new Map(await Promise.all(snapshot.messages.map(async m => [m.id, await partner.chatVisible(m.id)] as const)));
     if (selectedTurns && snapshot.messages.some(message => !visible.get(message.id))) throw new Error('Final history is awaiting delivery reconciliation');
-    const ordered: Array<{ order: number; position?: number; message: ChatMessage; fileIds?: string[]; stableText?: string; stableImage?: ImageRef }> = [];
+    const ordered: Array<{ order: number; position?: number; message: ChatMessage; fileIds?: string[]; stableText?: string; syncText?: string; stableImage?: ImageRef }> = [];
     for (const m of snapshot.messages) {
       if (!visible.get(m.id)) continue;
       const images = (await Promise.all(m.inputImages.map(image => partner.sharedImageRef(image.id)))).filter((ref): ref is ImageRef => !!ref);
@@ -45,6 +46,13 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
         if (part.imageIndex === undefined || m.inputImages.length !== post.imageCount) return true;
         const id = m.inputImages[part.imageIndex]?.id;
         return !images.some(image => image.attachmentId === id && image.availability === 'available');
+      }).map(part => part.text).join('\n');
+      // Sync uses the durable reference, independent of whether its bytes are
+      // currently readable. Keep Web's availability-based text unchanged.
+      const syncPostText = post?.parts.filter(part => {
+        if (part.imageIndex === undefined || m.inputImages.length !== post.imageCount) return true;
+        const id = m.inputImages[part.imageIndex]?.id;
+        return !images.some(image => image.attachmentId === id);
       }).map(part => part.text).join('\n');
       const source: ChatMessage['source'] = m.keet
         ? { kind: 'keet', channel: m.keet.kind, destination: m.keet.destination, senderLabel: m.keet.senderLabel }
@@ -58,7 +66,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       const owner = snapshot.results.find(result => result.sourceIds.includes(m.id));
       const slot = owner?.timeline.find(entry => entry.kind === 'user' && entry.sourceIds.includes(m.id));
       const position = slot ? slot.position + slot.sourceIds.indexOf(m.id) / (slot.sourceIds.length + 1) : undefined;
-      ordered.push({ order: owner ? owner.anchorSequence * 2 : m.sequence * 2, ...(owner ? { position: position ?? -1 } : {}), fileIds: m.inputFiles, ...(post ? { stableText: post.parts.map(part => part.text).join('\n') } : {}), message: {
+      ordered.push({ order: owner ? owner.anchorSequence * 2 : m.sequence * 2, ...(owner ? { position: position ?? -1 } : {}), fileIds: m.inputFiles, ...(post ? { stableText: post.parts.map(part => part.text).join('\n'), ...(!m.keet && !m.matrix ? { syncText: syncPostText } : {}) } : {}), message: {
         id: m.id, role: 'user', text: m.keet ? `${m.keet.text}${m.keet.imageNote ?? ''}` : m.matrix ? m.matrix.body : post ? postText! : m.input,
         ...(images.length ? { images } : {}), createdAt: m.matrix?.timestamp ?? m.post?.timestamp ?? m.created,
         operationId: m.id, turnId: m.turnId, ...(source ? { source } : {}),
@@ -91,13 +99,21 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
     // Check file bytes only for the messages actually returned on this page.
     // Do not retain results across reads: files can change or disappear.
     const messages: ChatMessage[] = [];
+    const syncMessages: ChatMessage[] = [];
     const projections: HistoryProjection[] = [];
-    for (const { message, fileIds, stableText, stableImage } of ordered.slice(start, end)) {
+    for (const { message, fileIds, stableText, syncText, stableImage } of ordered.slice(start, end)) {
       if (selectedMessages && !selectedMessages.has(message.id)) continue;
       // Bound concurrent buffers to one message's files (at most six).
       const files = (await Promise.all((fileIds ?? []).map(id => partner.sharedFileRef(id)))).filter((ref): ref is FileRef => !!ref);
       const full = files.length ? { ...message, files } : message;
       messages.push(full);
+      // The shared schema forbids images beside imageState=unknown; retain
+      // the durable ID for sync while leaving the live placeholder unchanged.
+      const { imageState: _imageState, ...withoutImageState } = full;
+      const historical = stableImage?.availability === 'missing' && full.imageState === 'unknown'
+        ? { ...withoutImageState, images: [stableImage] } : full;
+      const syncHistorical = syncText === undefined ? historical : { ...historical, text: syncText };
+      syncMessages.push(syncHistorical);
       if (selectedTurns) {
         const owner = snapshot.results.find(result => result.turnId === full.turnId);
         const alarm = owner?.sourceIds.length === 1 ? /^alarm:([^:]+):(\d+)$/u.exec(owner.sourceIds[0]!) : undefined;
@@ -108,13 +124,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
           ...(full.imageState && full.imageState !== 'failed' ? { imageState: 'ready', images: stableImageRef ? [stableImageRef] : [] } : {}),
           ...(full.images && !full.imageState ? { images: full.images.map(({ availability: _availability, ...ref }) => ref) } : {}),
           ...(full.files ? { files: full.files.map(({ availability: _availability, ...ref }) => ref) } : {}) };
-        // The shared schema permits a missing image reference without an
-        // imageState, but forbids images beside imageState=unknown. Keep the
-        // live placeholder unchanged and retain the durable ID for sync clients.
-        const { imageState: _imageState, ...withoutImageState } = full;
-        const historical = stableImage?.availability === 'missing' && full.imageState === 'unknown'
-          ? { ...withoutImageState, images: [stableImage] } : full;
-        projections.push({ record: { message: historical, ...(wake ? { wake } : {}) }, stable: stableJson([canonical, wake ?? null]) });
+        projections.push({ record: { message: historical, ...(wake ? { wake } : {}) }, syncRecord: { message: syncHistorical, ...(wake ? { wake } : {}) }, stable: stableJson([canonical, wake ?? null]) });
       }
     }
     let syncBefore: string | null = null;
@@ -131,7 +141,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
         if (row) syncBefore = historyCursor(snapshot.sessionId, state.historyId, 'older', { n: number, hash: row.prefixHash });
       }
     }
-    return { snapshot, messages, before: syncBefore, snapshotStream, projections };
+    return { snapshot, messages, syncMessages, before: syncBefore, snapshotStream, projections };
   }
   const session = partner.historySession(), store = partner.historyStore;
   const sameScope = () => partner.historyStore === store && partner.historySession() === session;
@@ -191,9 +201,11 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
     if (streamChanged() || staleStream()) throw new Error('Chat projection changed during read');
     p.messages = p.messages.map(message => message.textState === 'streaming'
       ? { ...message, text: streamingReply!.text } : message);
+    p.syncMessages = p.syncMessages.map(message => message.textState === 'streaming'
+      ? { ...message, text: streamingReply!.text } : message);
     return project(p, streamingReply);
   }
-  async function readView(): Promise<ChatView> {
+  async function readView(sync = false): Promise<ChatView> {
     const images = await partner.sharedImageLimits();
     const files = await partner.sharedFileLimits();
     return consistentPage((p, streamingReply) => {
@@ -207,7 +219,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
         ...(streamingReply && !replyCompletedTurnId && !p.messages.some(m => m.id === streamingReply.id) ? { streamingReply } : {}),
         contextUsage: { tokens: p.snapshot.context?.activeTokens ?? null, capacity: p.snapshot.context?.windowTokens ?? null },
         compaction: p.snapshot.lifecycle.latest ? { id: p.snapshot.lifecycle.latest.nativeId ?? null, status: p.snapshot.lifecycle.latest.status } : null,
-        messages: p.messages, before: p.before, capabilities: { ...capabilities, images, files, workspaceImages: true } };
+        messages: sync ? p.syncMessages : p.messages, before: p.before, capabilities: { ...capabilities, images, files, workspaceImages: true } };
     });
   }
   function overlay(view: ChatView): ChatView {
@@ -244,7 +256,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
         waitingChanged = false;
         // A later update for the same source must be able to retry its position.
         waitingReply = undefined;
-        if (!closed) changed?.({ type: 'error', error });
+        if (!closed && !(syncSubscription && error instanceof Error && error.message === 'Chat projection changed during read')) changed?.({ type: 'error', error });
       } finally { running = false; if (dirty && !closed) refresh(); }
     })();
   }
@@ -275,6 +287,43 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       work.then(value => { signal.removeEventListener('abort', abort); resolve(value); }, error => { signal.removeEventListener('abort', abort); reject(error); });
     });
   }
+  async function historySync(input: Parameters<ChatBackend['historySync']>[0], forSync: boolean): Promise<HistorySyncResult> {
+      if (input.sessionId !== session || !sameScope()) throw new Error('Wrong session');
+      await historyManager.ready;
+      if (!sameScope()) throw new Error('History session changed');
+      const source = {
+        state: session => store.historyIndexState(session),
+        entries: (session, after, through, limit, descending) => store.historyIndexEntries(session, after, through, limit, descending),
+        async project(rows) {
+          const turns = [...new Set(rows.flatMap(row => row.turnId ? [row.turnId] : []))];
+          const projected = await historyManager.project(turns, new Set(rows.map(row => row.messageId)));
+          const byId = new Map(projected.map(value => [value.record.message.id, value]));
+          return rows.map(row => { const value = byId.get(row.messageId); if (!value) throw new HistoryProjectionMismatch('Indexed history message is unavailable'); return forSync ? { record: value.syncRecord, stable: value.stable } : value; });
+        },
+      } satisfies import('./history-sync.ts').HistorySyncSource;
+      let result: HistorySyncResult;
+      try { result = await readHistorySync(source, input); }
+      catch (error) {
+        if (!(error instanceof HistoryProjectionMismatch)) throw error;
+        if (!sameScope()) throw new Error('History session changed');
+        await historyManager.repair();
+        result = input.kind === 'start' ? await readHistorySync(source, input) : { kind: 'resyncRequired', sessionId: input.sessionId };
+      }
+      if (!sameScope()) throw new Error('History session changed');
+      return result;
+  }
+  function subscribe(listener: Parameters<ChatBackend['subscribe']>[0], sync: boolean) {
+    changed = listener; syncSubscription = sync;
+    const off = partner.subscribeChat(observation => {
+      if (closed) return;
+      if (observation.type === 'delivery') { changed?.({ type: 'deliveryResult', scope, receipt: observation.receipt }); return; }
+      if (observation.type === 'delta') replyUpdate(observation.reply.id, observation.reply.turnId, observation.reply.text, 'streaming');
+      else if (observation.type === 'completed') replyUpdate(observation.id, observation.turnId, observation.text, 'complete');
+      else if (observation.type === 'change' || (sync && observation.type === 'reply-settled')) refresh();
+    });
+    historyManager.listeners.add(refresh);
+    return { scope, close() { closed = true; changed = undefined; off(); historyManager.listeners.delete(refresh); } };
+  }
   return {
     async search({ query }) {
       if (!conversationSearch) throw new Error('Search unavailable');
@@ -296,31 +345,16 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       if (dirty) queueMicrotask(refresh);
       return view;
     },
-    async historySync(input) {
-      if (input.sessionId !== session || !sameScope()) throw new Error('Wrong session');
-      await historyManager.ready;
-      if (!sameScope()) throw new Error('History session changed');
-      const source = {
-        state: session => store.historyIndexState(session),
-        entries: (session, after, through, limit, descending) => store.historyIndexEntries(session, after, through, limit, descending),
-        async project(rows) {
-          const turns = [...new Set(rows.flatMap(row => row.turnId ? [row.turnId] : []))];
-          const projected = await historyManager.project(turns, new Set(rows.map(row => row.messageId)));
-          const byId = new Map(projected.map(value => [value.record.message.id, value]));
-          return rows.map(row => { const value = byId.get(row.messageId); if (!value) throw new HistoryProjectionMismatch('Indexed history message is unavailable'); return value; });
-        },
-      } satisfies import('./history-sync.ts').HistorySyncSource;
-      let result: HistorySyncResult;
-      try { result = await readHistorySync(source, input); }
-      catch (error) {
-        if (!(error instanceof HistoryProjectionMismatch)) throw error;
-        if (!sameScope()) throw new Error('History session changed');
-        await historyManager.repair();
-        result = input.kind === 'start' ? await readHistorySync(source, input) : { kind: 'resyncRequired', sessionId: input.sessionId };
-      }
-      if (!sameScope()) throw new Error('History session changed');
-      return result;
+    async readSync(signal): Promise<ChatView> {
+      if (signal?.aborted || closed) throw new Error('Chat read cancelled');
+      const view = overlay(await abortable(readView(true), signal));
+      if (signal?.aborted || closed) throw new Error('Chat read cancelled');
+      current = view;
+      if (dirty) queueMicrotask(refresh);
+      return view;
     },
+    historySync: input => historySync(input, false),
+    historySyncForSync: input => historySync(input, true),
     compact: input => partner.compact({ ...input, authorize }),
     async submit(input) {
       const receipt = await partner.submitNativeDelivery(input, authorize, authorizeCommit);
@@ -359,18 +393,8 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
           : alarm.schedule.kind === 'interval' ? { kind: 'interval' as const, everySeconds: alarm.schedule.everyMinutes * 60, anchor: alarm.createdAt }
           : alarm.schedule })) };
     },
-    subscribe(listener) {
-      changed = listener;
-      const off = partner.subscribeChat(observation => {
-        if (closed) return;
-        if (observation.type === 'delivery') { changed?.({ type: 'deliveryResult', scope, receipt: observation.receipt }); return; }
-        if (observation.type === 'delta') replyUpdate(observation.reply.id, observation.reply.turnId, observation.reply.text, 'streaming');
-        else if (observation.type === 'completed') replyUpdate(observation.id, observation.turnId, observation.text, 'complete');
-        else if (observation.type === 'change') refresh();
-      });
-      historyManager.listeners.add(refresh);
-      return { scope, close() { closed = true; changed = undefined; off(); historyManager.listeners.delete(refresh); } };
-    },
+    subscribe: listener => subscribe(listener, false),
+    subscribeSync: listener => subscribe(listener, true),
   };
 }
 

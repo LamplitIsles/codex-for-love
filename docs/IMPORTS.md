@@ -1,5 +1,19 @@
 # Source and license provenance
 
+## LiveStore chat synchronization — CFL #170 / ETOS #30
+
+`apps/partner/runtime/chat-events.ts` is the shared v1 schema supplied for the
+CFL/ETOS implementation, SHA-256
+`00e8bc711b0890dccd05dc0a63edb31896bab10d9662bbddc0ee7012e05dcff1`.
+It is consumed with LiveStore 0.5.1 (Apache-2.0), including its Node adapter,
+S2 provider and wa-sqlite (MIT). Fractional indexing 4.0.0 is CC0-1.0.
+The Linux x64 package includes S2 Lite from the official S2 CLI 0.52.0 release
+(MIT); executable SHA-256 is
+`55d2cdf8b97cef44e7625cfb6ac4e44622a966248a1b8c27694ea54733713f96`.
+The release includes the corresponding license notices. The qrcode-generator
+2.0.4 npm package omits its MIT license file; the included notice comes from
+its upstream repository and matches the copyright in the shipped source.
+
 ## Browser Passkey verification
 
 CFL uses Better Auth 1.7.14 and its matching Passkey and OAuth Provider plugins (MIT). The Passkey plugin uses `@simplewebauthn/server` 13.3.3 (MIT), by Matthew Miller and contributors. The production bundle includes these packages and their dependencies; release preparation retains their installed license and notice files under `vendor/licenses/auth/`. App owns the browser integration; the independently selected App revision must match CFL's compiled public contracts exactly.

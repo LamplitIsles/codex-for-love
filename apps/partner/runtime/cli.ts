@@ -15,6 +15,8 @@ import { prepareCodex } from './startup-codex.ts';
 import { AuthStore } from './auth.ts';
 import { openMigratedVault } from './migrated-vault.ts';
 import { acquirePrivateFileLock } from './private-file-lock.ts';
+import { createChatSyncController } from './chat-sync-controller.ts';
+import { fileURLToPath } from 'node:url';
 
 const cliArgs = process.argv.slice(2);
 if (cliArgs[0] === '--') cliArgs.shift();
@@ -102,8 +104,9 @@ if (command === 'pair') {
   let partner: Awaited<ReturnType<typeof createPartner>>;
   try { partner = await createPartner(config, credentials); } catch (error) { auth.close(); throw error; }
   let app: ReturnType<typeof createWebServer>;
-  try { app = createWebServer(partner, assets, { auth, keetReceiver: credentials.keet_receiver, conversationSearch: createConversationSearch({ workspace: config.workspace! }) }); }
-  catch (error) { auth.close(); await partner.close(); throw error; }
+  const chatSync = createChatSyncController(partner, config.state, fileURLToPath(new URL('../bin/s2', import.meta.url)));
+  try { app = createWebServer(partner, assets, { auth, keetReceiver: credentials.keet_receiver, conversationSearch: createConversationSearch({ workspace: config.workspace! }), chatSync }); }
+  catch (error) { auth.close(); await chatSync.close?.(); await partner.close(); throw error; }
   app.server.on('error', async (error) => { console.error(error.message); await app.close(); process.exitCode = 1; });
   app.server.listen(config.port, config.listen_host, () => console.log(`Companion: ${auth.origin}`));
   let stopping = false;

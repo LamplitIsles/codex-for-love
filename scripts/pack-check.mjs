@@ -4,6 +4,8 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { requireAuthMarker } from '../apps/partner/runtime/frontend-contract.ts';
+import { S2_BINARY_SHA256 } from './s2-release.mjs';
+import { createHash } from 'node:crypto';
 
 const root = resolve(import.meta.dirname, '..');
 const directory = 'packages/codex-for-love';
@@ -20,6 +22,12 @@ try {
   if (manifest.name !== name || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(manifest.version)) throw new Error(`${name} has an unexpected identity.`);
   if (['install', 'preinstall', 'postinstall'].some((key) => key in (manifest.scripts ?? {}))) throw new Error(`${name} ships an install hook.`);
   const runtimeVersions = { sharp: partnerRequire('sharp/package.json').version, koffi: partnerRequire('koffi').version };
+  if (createHash('sha256').update(await readFile(join(path, 'vendor/bin/s2'))).digest('hex') !== S2_BINARY_SHA256) throw new Error(`${name} has an invalid S2 executable.`);
+  const adapterRequire = createRequire(partnerRequire.resolve('@livestore/adapter-node'));
+  const sqliteRequire = createRequire(adapterRequire.resolve('@livestore/sqlite-wasm'));
+  const wasm = await readFile(sqliteRequire.resolve('@livestore/wa-sqlite/dist/wa-sqlite.node.wasm'));
+  if (!(await readFile(join(path, 'vendor/runtime/wa-sqlite.node.wasm'))).equals(wasm)) throw new Error(`${name} has an invalid LiveStore SQLite runtime.`);
+  if (!files.has('vendor/licenses/s2-0.52.0-MIT.txt')) throw new Error(`${name} omits the S2 license.`);
   for (const [dependency, version] of Object.entries(runtimeVersions)) {
     if (manifest.dependencies?.[dependency] !== version) throw new Error(`${name} must depend on the same installed ${dependency} version as the Partner build.`);
   }

@@ -95,7 +95,10 @@ An owner inspecting a previously retired file operation receives HTTP 410 with e
 inspect an uncertain submission before taking that action. Partner requires
 matching published App streaming contracts and refuses to start without them.
 
-The official Codex thread remains the conversation authority. CFL does not duplicate model transcripts, reasoning, or tool payloads into its own database. The workspace can be read, backed up, searched, corrected, and moved with ordinary local tools.
+The official Codex thread remains the conversation authority. CFL publishes
+visible chat events to its local sync log; reasoning and tool payloads are not
+part of that log. The workspace can be read, backed up, searched, corrected,
+and moved with ordinary local tools.
 
 Every installation selects canonical App `latest` by default or an exact commit
 at startup; prebuilt browser resources are downloaded independently. See the
@@ -141,6 +144,22 @@ codex-for-love pair /path/to/partner.toml
 ```
 
 Enter the code in the page and create a Passkey. The code expires after ten minutes. For recovery, generate another code and enroll a replacement; only a successful replacement revokes the old Passkey and sessions. Keep the configured `state` directory private and durable: it contains `auth.db` and the `auth-secret` signing key. The database contains Passkey public keys, browser sessions, and hashed native tokens and pairing codes. Do not copy pairing codes into URLs or logs. Use a fresh workspace for a new conversation.
+
+The Linux x64 package also carries S2 Lite for read-only chat synchronization.
+CFL starts it on loopback inside the existing service and stores its durable log
+and writer under `<state>/chat-sync/`. Keep that directory private and preserve
+it with the rest of `state`; stop CFL before copying it so both stores are
+consistent. The synchronization endpoint uses the existing owner session or
+native token. It exposes only the current conversation, and clients send
+messages through the existing command channel. The recent preview is not a
+sync cursor.
+
+If synchronization is unavailable, the chat sync endpoints return 503 while
+the existing web and command paths remain available. The process log includes
+`chat_sync.unavailable` and a reason. In particular, `record_too_large` means a
+visible source exceeds the current S2 record limit; the existing chat history
+remains available while synchronization is paused. No separate service or
+runtime download is required for S2 Lite.
 
 For remote access, set `origin = "https://partner.example.com"` to the exact public HTTPS origin and terminate TLS at a trusted reverse proxy that forwards the original request. The Passkey is tied to this hostname. Browser HTTP, media and WebSocket requests require an owner session. Native clients can use the ETOS OAuth public client with authorization code and S256 PKCE after owner consent; ETOS still needs its own client implementation before it can connect. See the [operator guide](docs/operator-guide.md#browser-authentication) for details.
 

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepared, verifyPrepared, cflIdentity } from './shared-source.mjs';
+import { prepareS2Binary } from './s2-release.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const releaseRequire = createRequire(import.meta.url);
@@ -18,6 +19,8 @@ if (JSON.stringify(built) !== JSON.stringify(manifest)) throw new Error('Build r
 manifest.cfl = cflIdentity();
 await rm(join(mainPackage, 'vendor'), { recursive: true, force: true });
 const vendor = join(mainPackage, 'vendor');
+await mkdir(join(vendor, 'bin'), { recursive: true });
+await prepareS2Binary(join(vendor, 'bin/s2'), join(root, 'apps/partner/package.json'));
 await Promise.all([
   cp(join(root, 'apps', 'partner', 'config.example.toml'), join(vendor, 'config.example.toml')),
   cp(join(root, 'apps', 'partner', 'ecosystem-mcp.example.toml'), join(vendor, 'ecosystem-mcp.example.toml')),
@@ -30,6 +33,10 @@ const rolldown = join(dirname(rolldownPackage), rolldownManifest.bin.rolldown);
 for (const [entry, output] of [['cli.ts', 'cli.mjs'], ['companion-mcp.ts', 'companion-mcp.mjs']]) {
   execFileSync(process.execPath, [rolldown, join(root, 'apps', 'partner', 'runtime', entry), '--platform=node', '--format=esm', '--no-codeSplitting', '--external', 'sharp', '--external', 'koffi', '--file', join(vendor, 'runtime', output)], { cwd: root, stdio: 'inherit' });
 }
+const partnerRequire = createRequire(join(root, 'apps/partner/package.json'));
+const adapterRequire = createRequire(partnerRequire.resolve('@livestore/adapter-node'));
+const sqliteRequire = createRequire(adapterRequire.resolve('@livestore/sqlite-wasm'));
+await cp(sqliteRequire.resolve('@livestore/wa-sqlite/dist/wa-sqlite.node.wasm'), join(vendor, 'runtime/wa-sqlite.node.wasm'));
 await cp(join(root, 'apps', 'partner', 'runtime', 'session-start-hook.mjs'), join(vendor, 'runtime', 'session-start-hook.mjs'));
 await writeFile(join(vendor, 'package.json'), '{"type":"module"}\n');
 await cp(join(root, 'LICENSE'), join(mainPackage, 'LICENSE'));
@@ -38,6 +45,7 @@ await cp(join(prepared, 'licenses'), join(vendor, 'licenses'), { recursive: true
 // Retain notices for bundled authentication and contract dependencies.
 const visited = new Set();
 async function copyDependencyLicenses(name, parent, category = 'auth') {
+  if (name.startsWith('@types/') || name === '@cloudflare/workers-types') return; // Type-only packages have no runtime payload.
   const entry = createRequire(parent).resolve(name);
   let directory = dirname(entry), info;
   for (;;) {
@@ -58,6 +66,12 @@ async function copyDependencyLicenses(name, parent, category = 'auth') {
     await cp(join(root, 'licenses/tr46-0.0.3-MIT.txt'), join(destination, 'LICENSE'));
     return;
   }
+  if (!names.length && category === 'chat-sync' && key === 'qrcode-generator@2.0.4') {
+    const destination = join(vendor, 'licenses', category, key);
+    await mkdir(destination, { recursive: true });
+    await cp(join(root, 'licenses/qrcode-generator-2.0.4-MIT.txt'), join(destination, 'LICENSE'));
+    return;
+  }
   if (!names.length) throw new Error(`Missing license notice for ${key}`);
   const destination = join(vendor, 'licenses', category, key.replaceAll('/', '__'));
   await mkdir(destination, { recursive: true });
@@ -71,6 +85,9 @@ await copyDependencyLicenses('typebox', join(prepared, 'contracts/package.json')
 await copyDependencyLicenses('marked', join(prepared, 'contracts/package.json'), 'contracts');
 await copyDependencyLicenses('@elevenlabs/elevenlabs-js', join(root, 'apps/partner/package.json'), 'elevenlabs');
 await copyDependencyLicenses('luxon', join(root, 'apps/partner/package.json'), 'alarms');
+for (const name of ['@livestore/adapter-node', '@livestore/livestore', '@livestore/sync-s2', 'effect', 'fractional-indexing']) {
+  await copyDependencyLicenses(name, join(root, 'apps/partner/package.json'), 'chat-sync');
+}
 for (const name of ['ajv', 'ws']) {
   await copyDependencyLicenses(name, join(root, 'packages/codex-app-server-client/package.json'), 'codex-sdk');
 }

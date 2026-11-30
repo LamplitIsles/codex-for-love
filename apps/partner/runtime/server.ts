@@ -22,6 +22,7 @@ import { receiverAuthorized } from './post.ts';
 import { FileOperationNotFound, FileOperationRetired } from './store.ts';
 import { validateManifest } from './file-operations.ts';
 import { createImageThumbnails, readThumbnailSource, thumbnailIdentity } from './image-thumbnails.ts';
+import { pullChatSync, type ChatSyncProxy } from './chat-sync-proxy.ts';
 
 const keetEventBodyLimit = 128 * 1024;
 
@@ -50,7 +51,7 @@ function json(response: ServerResponse, value: unknown, status = 200, cacheContr
   response.writeHead(status, { 'content-type': 'application/json', 'cache-control': cacheControl });
   response.end(JSON.stringify(value));
 }
-export function createWebServer(partner: Partner, assets: string, options: { auth: AuthStore; keetReceiver?: string; heartbeatMs?: number; conversationSearch?: ConversationSearch }) {
+export function createWebServer(partner: Partner, assets: string, options: { auth: AuthStore; keetReceiver?: string; heartbeatMs?: number; conversationSearch?: ConversationSearch; chatSync?: ChatSyncProxy }) {
   const serve = sirv(assets, {
     single: false,
     setHeaders(response, pathname) {
@@ -64,6 +65,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
     try { return await options.auth.authorize(request); } catch { return false; }
   };
   const streams = new Map<ServerResponse, IncomingMessage>();
+  const streamScopes = new Map<ServerResponse, () => boolean>();
   const activeSockets = new Map<import('ws').WebSocket, IncomingMessage>();
   let activeFileDownloads = 0;
   let activeWorkspaceMedia = 0;
@@ -90,6 +92,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
   const revokeConnections = () => {
     for (const [socket, request] of activeSockets) if (!stillAuthorized(request)) socket.terminate();
     for (const [response, request] of streams) if (!stillAuthorized(request)) response.end();
+    for (const [response, valid] of streamScopes) if (!valid()) response.end();
   };
   const revocationTimer = setInterval(revokeConnections, 1000);
   revocationTimer.unref();
@@ -159,6 +162,22 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         if ((request.method !== 'GET' && request.method !== 'HEAD') || request.headers.origin || request.headers['sec-fetch-site'] === 'cross-site') {
           if (!options.auth.sameOrigin(request)) return json(response, { error: { code: 'forbidden_origin', message: 'Open the configured site origin and try again.' } }, 403);
         }
+      }
+      if (path === '/api/chat/sync' && options.chatSync) {
+        await pullChatSync(request, response, options.chatSync, () => stillAuthorized(request), valid => {
+          streams.set(response, request); streamScopes.set(response, valid);
+          response.once('close', () => { streams.delete(response); streamScopes.delete(response); });
+        });
+        return;
+      }
+      if (path === '/api/chat/sync/recent' && options.chatSync) {
+        if (request.method !== 'GET') return json(response, { error: 'Method not allowed' }, 405);
+        if (new URL(request.url ?? '/', 'http://localhost').search) return json(response, { error: 'Invalid query' }, 400);
+        try {
+          const recent = await options.chatSync.recent?.();
+          if (!stillAuthorized(request)) return unauthorized();
+          return recent ? humanJson(recent) : json(response, { error: 'Chat sync unavailable' }, 503);
+        } catch { return stillAuthorized(request) ? json(response, { error: 'Chat sync unavailable' }, 503) : unauthorized(); }
       }
       if (path === '/api/background-settings' || path.startsWith('/api/background-settings/')) {
         const fail = (code: string, status: number) => json(response,{error:{code,message:'Background could not be confirmed. Refresh settings before trying again.'}},status);
@@ -648,7 +667,8 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         for (const response of streams.keys()) response.end();
         server.closeAllConnections();
         if (server.listening) await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-        await partner.close();
+        try { await options.chatSync?.close?.(); }
+        finally { await partner.close(); }
       } finally { options.auth.close(); }
     })();
   } };

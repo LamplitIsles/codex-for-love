@@ -23,6 +23,10 @@ import { ensureHookDeclaration } from '../runtime/context-bootstrap.ts';
 import { Store } from '../runtime/store.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { createCodexChatBackend } from '../runtime/chat.ts';
+import { createStorePromise } from '@livestore/livestore';
+import { makeAdapter } from '@livestore/adapter-node';
+import { chatSchema } from '../runtime/chat-events.ts';
+import { createChatPublisher } from '../runtime/chat-sync-publisher.ts';
 import type { Partner } from '../runtime/partner.ts';
 
 const starts = async (f: Awaited<ReturnType<typeof fixture>>) => (await f.requests()).filter(r => r.method === 'turn/start').map(r => r.params as { threadId: string; clientUserMessageId: string; input: Array<{ type: string; text?: string; path?: string }>; additionalContext: Record<string,{ kind: string; value: string }> });
@@ -1316,6 +1320,7 @@ test('canonical send-only mention names use strict XOR while event and history c
 
 test('Post display suppresses only the exact available shared image and preserves unavailable and other media', async () => {
   const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  const store = await createStorePromise({ storeId: 'post-media-fixture', schema: chatSchema, disableDevtools: true, adapter: makeAdapter({ clientId: 'post-media-fixture', storage: { type: 'in-memory' } }) });
   try {
     const partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
     const e = event('display-media-correspondence');
@@ -1337,16 +1342,32 @@ test('Post display suppresses only the exact available shared image and preserve
     assert(message.text.includes('[image "missing-image": unavailable (Post)]'));
     for (const type of ['file', 'audio', 'video']) assert(message.text.includes(`[${type} "${type}": available via Post asset-fetch]`));
     assert.equal(message.images!.length, 1); assert.equal(message.images![0]!.availability, 'available');
+    const attachmentId = message.images![0]!.attachmentId;
+    const syncInitial = await backend.historySyncForSync({ kind: 'start', sessionId: initial.sessionId });
+    assert.equal(syncInitial.kind, 'start'); if (syncInitial.kind !== 'start') throw new Error();
+    const syncMessage = syncInitial.records.find(record => record.message.id === id)!.message;
+    const publisher = createChatPublisher(store, initial.sessionId);
+    publisher.publish(syncMessage, 'a0');
     const path = call.input.find(part => part.type === 'localImage')!.path!;
     assert(path.startsWith(f.directory + '/')); await unlink(path);
     message = (await backend.read()).messages.find(m => m.id === id)!;
     assert.equal(message.images![0]!.availability, 'missing');
     assert(message.text.includes('[image "ast_example": attached]'), 'checkpoint status alone cannot hide a nonavailable shared attachment');
+    const syncLive = (await backend.readSync()).messages.find(m => m.id === id)!;
+    const syncAfter = await backend.historySyncForSync({ kind: 'start', sessionId: initial.sessionId });
+    assert.equal(syncAfter.kind, 'start'); if (syncAfter.kind !== 'start') throw new Error();
+    const syncHistory = syncAfter.records.find(record => record.message.id === id)!.message;
+    assert.equal(syncLive.text, syncMessage.text); assert.equal(syncHistory.text, syncMessage.text);
+    assert.equal(syncLive.images![0]!.attachmentId, attachmentId); assert.equal(syncLive.images![0]!.availability, 'missing');
+    assert(syncLive.text.includes('[image "missing-image": unavailable (Post)]'));
+    for (const type of ['file', 'audio', 'video']) assert(syncLive.text.includes(`[${type} "${type}": available via Post asset-fetch]`));
+    publisher.publish(syncLive, 'a0'); publisher.publish(syncHistory, 'a0');
+
     const after = await backend.historySync({ kind: 'start', sessionId: initial.sessionId });
     assert.equal(after.kind, 'start'); if (after.kind !== 'start') throw new Error();
     assert.equal(after.historyId, initial.historyId, 'availability does not rewrite the history prefix');
     const resume = await backend.historySync({ kind: 'newer', sessionId: initial.sessionId, after: initial.head });
     assert.equal(resume.kind, 'newer'); if (resume.kind !== 'newer') throw new Error();
     assert.deepEqual(resume.records, []);
-  } finally { await h?.close(); await s.close(); }
+  } finally { await store.shutdownPromise(); await h?.close(); await s.close(); }
 });
