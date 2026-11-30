@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { DateTime } from 'luxon';
 import { z } from 'zod';
 
 const clock = z.object({ hour: z.number().int().min(0).max(23), minute: z.number().int().min(0).max(59), timeZone: z.string().min(1).max(100) }).strict();
@@ -24,13 +25,12 @@ function database(path: string): DatabaseSync {
   db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS alarms (id TEXT PRIMARY KEY, message TEXT NOT NULL, schedule TEXT NOT NULL, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS alarms_due ON alarms(next_at)');
   return db;
 }
-function localParts(at: number, timeZone: string): { hour: number; minute: number; weekday: number; date: string } {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(at);
+function localDate(at: number, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(at);
   const get = (kind: string) => parts.find(part => part.type === kind)?.value ?? '';
-  const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(get('weekday'));
-  return { hour: Number(get('hour')), minute: Number(get('minute')), weekday, date: `${get('year')}-${get('month')}-${get('day')}` };
+  return `${get('year')}-${get('month')}-${get('day')}`;
 }
-/** The first matching wall-clock minute strictly after `after`; earliest instant wins at a DST fold. */
+/** The next local occurrence strictly after `after`, including both possible fold instants. */
 export function nextAlarmAt(schedule: AlarmSchedule, after: number, previousDate?: string): number {
   if (schedule.kind === 'once') {
     const at = Date.parse(schedule.at);
@@ -39,10 +39,16 @@ export function nextAlarmAt(schedule: AlarmSchedule, after: number, previousDate
   }
   if (schedule.kind === 'interval') return after + schedule.everyMinutes * 60_000;
   new Intl.DateTimeFormat('en-US', { timeZone: schedule.timeZone });
-  let candidate = Math.floor(after / 60_000) * 60_000 + 60_000;
-  for (let minute = 0; minute < 15 * 24 * 60; minute++, candidate += 60_000) {
-    const parts = localParts(candidate, schedule.timeZone);
-    if (parts.date !== previousDate && parts.hour === schedule.hour && parts.minute === schedule.minute && (schedule.kind === 'daily' || parts.weekday === schedule.weekday)) return candidate;
+  const local = DateTime.fromMillis(after, { zone: schedule.timeZone });
+  let date = DateTime.utc(local.year, local.month, local.day);
+  const limit = Math.floor(after / 60_000) * 60_000 + 15 * 24 * 60 * 60_000;
+  for (let day = 0; day <= 15; day++, date = date.plus({ days: 1 })) {
+    if (schedule.kind === 'weekly' && date.weekday % 7 !== schedule.weekday) continue;
+    // Luxon advances a nonexistent wall time by the zone's actual gap.
+    const candidate = DateTime.fromObject({ year: date.year, month: date.month, day: date.day, hour: schedule.hour, minute: schedule.minute }, { zone: schedule.timeZone });
+    if (!candidate.isValid || candidate.toISODate() === previousDate) continue;
+    const future = candidate.getPossibleOffsets().map(value => value.toMillis()).filter(value => value > after && value <= limit);
+    if (future.length) return Math.min(...future);
   }
   throw new Error('No next alarm time in the chosen time zone');
 }
@@ -81,6 +87,6 @@ export function completeAlarmOccurrence(path: string, alarm: Alarm, now = Date.n
   const db = database(path);
   try {
     if (alarm.schedule.kind === 'once') db.prepare('DELETE FROM alarms WHERE id=? AND next_at=?').run(alarm.id, alarm.nextAt);
-    else db.prepare('UPDATE alarms SET next_at=? WHERE id=? AND next_at=?').run(nextAlarmAt(alarm.schedule, now, alarm.schedule.kind === 'interval' ? undefined : localParts(alarm.nextAt, alarm.schedule.timeZone).date), alarm.id, alarm.nextAt);
+    else db.prepare('UPDATE alarms SET next_at=? WHERE id=? AND next_at=?').run(nextAlarmAt(alarm.schedule, now, alarm.schedule.kind === 'interval' ? undefined : localDate(alarm.nextAt, alarm.schedule.timeZone)), alarm.id, alarm.nextAt);
   } finally { db.close(); }
 }

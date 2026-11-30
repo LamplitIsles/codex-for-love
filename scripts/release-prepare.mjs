@@ -70,6 +70,7 @@ for (const name of ['better-auth', '@better-auth/passkey', '@better-auth/oauth-p
 await copyDependencyLicenses('typebox', join(prepared, 'contracts/package.json'), 'contracts');
 await copyDependencyLicenses('marked', join(prepared, 'contracts/package.json'), 'contracts');
 await copyDependencyLicenses('@elevenlabs/elevenlabs-js', join(root, 'apps/partner/package.json'), 'elevenlabs');
+await copyDependencyLicenses('luxon', join(root, 'apps/partner/package.json'), 'alarms');
 for (const name of ['ajv', 'ws']) {
   await copyDependencyLicenses(name, join(root, 'packages/codex-app-server-client/package.json'), 'codex-sdk');
 }

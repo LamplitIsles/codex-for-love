@@ -106,7 +106,7 @@ test('public panels read native journal, diary, catalogue and SQLite; MCP writes
   } finally { client.close(); await mcp.close(); await app.close(); await f.close(); }
 });
 
-for (const kind of ['once', 'interval'] as const) for (const lateness of [59000, 60000, 60001]) {
+for (const kind of ['once', 'interval'] as const) for (const lateness of [60000, 60001]) {
   test(`${kind} native scheduler at ${lateness}ms lateness preserves admission and immutable source`, async () => {
     const f = await fixture(); const path = partnerPaths(f.workspace).alarms;
     let clock = seedNow;

@@ -123,11 +123,23 @@ test('alarm definitions persist with private storage and explicit recurrence', a
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('calendar recurrence respects time zones and a DST gap', () => {
+test('calendar recurrence advances a DST gap and resumes the requested local time', () => {
   const weekly = { kind: 'weekly' as const, weekday: 0, hour: 2, minute: 30, timeZone: 'America/New_York' };
-  const after = Date.parse('2026-03-08T06:00:00Z');
-  // 02:30 on spring-forward Sunday does not exist; the next Sunday is due.
-  assert.equal(nextAlarmAt(weekly, after), Date.parse('2026-03-15T06:30:00Z'));
+  const daily = { kind: 'daily' as const, hour: 2, minute: 30, timeZone: 'America/New_York' };
+  const due = Date.parse('2026-03-08T07:30:00Z');
+  // 02:30 does not exist; it moves forward to 03:30, even after 03:00 local.
+  for (const schedule of [weekly, daily]) {
+    assert.equal(nextAlarmAt(schedule, Date.parse('2026-03-08T06:00:00Z')), due);
+    assert.equal(nextAlarmAt(schedule, Date.parse('2026-03-08T07:00:00Z')), due);
+  }
+  assert.equal(nextAlarmAt(weekly, due), Date.parse('2026-03-15T06:30:00Z'));
+  assert.equal(nextAlarmAt(weekly, due, '2026-03-08'), Date.parse('2026-03-15T06:30:00Z'));
+  assert.equal(nextAlarmAt(daily, due), Date.parse('2026-03-09T06:30:00Z'));
+  assert.equal(nextAlarmAt(daily, due, '2026-03-08'), Date.parse('2026-03-09T06:30:00Z'));
+  const lordHowe = { kind: 'daily' as const, hour: 2, minute: 15, timeZone: 'Australia/Lord_Howe' };
+  assert.equal(nextAlarmAt(lordHowe, Date.parse('2026-10-03T15:35:00Z')), Date.parse('2026-10-03T15:45:00Z'));
+  assert.equal(nextAlarmAt(lordHowe, Date.parse('2026-10-03T15:45:00Z'), '2026-10-04'), Date.parse('2026-10-04T15:15:00Z'));
+  assert.throws(() => nextAlarmAt({ ...daily, timeZone: 'Invalid/Zone' }, due), RangeError);
 });
 
 test('daily alarm does not fire twice in a fall-back hour', async () => {
@@ -140,6 +152,49 @@ test('daily alarm does not fire twice in a fall-back hour', async () => {
     completeAlarmOccurrence(path, alarm, first + 60_000);
     assert.equal(listAlarms(path)[0]?.nextAt, Date.parse('2026-11-02T06:30:00Z'));
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('fold selects the earliest future instant unless that local date already fired', () => {
+  const daily = { kind: 'daily' as const, hour: 1, minute: 30, timeZone: 'America/New_York' };
+  const first = Date.parse('2026-11-01T05:30:00Z');
+  const second = Date.parse('2026-11-01T06:30:00Z');
+  const tomorrow = Date.parse('2026-11-02T06:30:00Z');
+  assert.equal(nextAlarmAt(daily, first - 1), first);
+  assert.equal(nextAlarmAt(daily, first), second);
+  assert.equal(nextAlarmAt(daily, first + 15 * 60_000), second);
+  assert.equal(nextAlarmAt(daily, first + 15 * 60_000, '2026-11-01'), tomorrow);
+  assert.equal(nextAlarmAt(daily, second), tomorrow);
+  const weekly = { ...daily, kind: 'weekly' as const, weekday: 0 };
+  assert.equal(nextAlarmAt(weekly, first + 15 * 60_000), second);
+  assert.equal(nextAlarmAt(weekly, first + 15 * 60_000, '2026-11-01'), Date.parse('2026-11-08T06:30:00Z'));
+});
+
+test('a gap-adjusted occurrence survives restart and advances its original weekly schedule', async () => {
+  const f = await fixture();
+  let clock = Date.parse('2026-03-08T07:00:00Z');
+  try {
+    const path = partnerPaths(f.workspace).alarms;
+    const alarm = createAlarm(path, 'Spring reminder', { kind: 'weekly', weekday: 0, hour: 2, minute: 30, timeZone: 'America/New_York' }, clock);
+    assert.equal(alarm.nextAt, Date.parse('2026-03-08T07:30:00Z'));
+    const id = `alarm:${alarm.id}:${alarm.nextAt}`;
+    let partner = await f.createPartner({ now: () => clock });
+    await partner.checkAlarms();
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 0);
+    await partner.close();
+    // The normal 60-second grace is measured from the adjusted occurrence.
+    clock = alarm.nextAt + 60_000;
+    partner = await f.createPartner({ now: () => clock });
+    await waitForNativeTurn(f.directory, id);
+    const turnId = await assertNativeTurn(f, id, 'Spring reminder');
+    await waitForHistory(partner, turnId);
+    await waitFor('gap occurrence advances', async () => listAlarms(path)[0]?.nextAt === Date.parse('2026-03-15T06:30:00Z'));
+    assert.deepEqual(listAlarms(path)[0]?.schedule, alarm.schedule);
+    await partner.close();
+    partner = await f.createPartner({ now: () => clock });
+    await partner.checkAlarms();
+    assert.equal(await assertNativeTurn(f, id, 'Spring reminder'), turnId);
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+  } finally { await f.close(); }
 });
 
 test('one-shot alarm within grace is admitted into the one Codex thread with self provenance', async () => {

@@ -21,6 +21,7 @@
     "@simplewebauthn/server": "14.0.3",
     "better-auth": "1.7.14",
     "koffi": "3.3.3",
+    "luxon": "3.7.2",
     "sharp": "^0.34.5",
     "sirv": "^3.0.2",
     "smol-toml": "^1.8.0",
@@ -30,6 +31,7 @@
     "zod": "^4.6.2"
   },
   "devDependencies": {
+    "@types/luxon": "^3.7.6",
     "@types/node": "^24.13.4",
     "@types/ws": "8.18.2",
     "@types/yauzl": "2.10.3",

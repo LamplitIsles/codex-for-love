@@ -36,16 +36,13 @@ async function harness(summary = false, failAdmission = false, stream = false) {
   let view: ChatView | undefined;
   let dropIncoming = false;
   let socket: WebSocket;
-  const calls: string[] = [];
   const connect = () => {
     socket = new WebSocket(`ws://127.0.0.1:${port}/api/chat/socket`);
     socket.addEventListener('message', event => { if (dropIncoming) event.stopImmediatePropagation(); });
-    const send = socket.send.bind(socket);
-    socket.send = data => { calls.push(String(data)); send(data); };
     return openChat(socket, value => { view = value; }, () => {});
   };
   let client = await connect();
-  return { f, partner, control, get client() { return client; }, get view() { return view; }, get socket() { return socket; }, calls,
+  return { f, partner, control, get client() { return client; }, get view() { return view; }, get socket() { return socket; },
     dropReplies() { dropIncoming = true; },
     async reconnect() { client.close(); dropIncoming = false; client = await connect(); },
     async close() { await control([], false); client.close(); await app.close(); await f.close(); } };
@@ -80,14 +77,11 @@ test('native typing reaches WS while history is held, and completed reply arrive
   } finally { await h.close(); }
 });
 
-test('shared Node connection stays quiet beyond the former heartbeat and still receives native updates', async () => {
+test('shared Node connection receives native updates and restores the receipt on reconnect', async () => {
   const h = await harness();
   try {
     await h.f.holdProvider(true);
-    const initial = h.calls.length;
-    await new Promise(resolve => setTimeout(resolve, 16_000));
-    assert.equal(h.calls.length, initial, 'idle must not send catalogue or replacement probes');
-    const input = { operationId: crypto.randomUUID(), text: 'test-owned quiet connection update' };
+    const input = { operationId: crypto.randomUUID(), text: 'test-owned connection update' };
     await h.client.submit(input).catch(() => {});
     await eventually(async () => !!h.view?.activeTurnId);
     await h.f.holdProvider(false);

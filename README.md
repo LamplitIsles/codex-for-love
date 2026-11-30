@@ -362,11 +362,17 @@ second session or automatically send to the Keet conversation where it was
 discussed. Its trigger appears on the left of the Companion timeline with a
 distinct self-set alarm label, followed by the Partner's ordinary reply.
 
+When a daily or weekly local time falls in a clock-forward gap, it moves forward
+by that time zone's gap for that occurrence; later occurrences use the original
+time. When a clock moves back, an alarm fires at most once per local date. An
+alarm created between the two instances of a repeated time uses the later one.
+
 The top-left drawer has a read-only Auto wake tab showing each current alarm and
 its next due time. Ask the Partner in chat to edit an alarm's message or cancel
 it. Editing preserves its schedule and next due time; already admitted
 reminders keep their original message. An occurrence up to and including 60
-seconds late follows the normal admission flow. Strictly more than 60 seconds
+seconds late follows the normal admission flow, measured from its adjusted due
+time when a clock-forward gap applies. Strictly more than 60 seconds
 late never starts Codex: a one-time alarm ends and disappears from the pending list; a recurring alarm advances to
 its next future occurrence. This rule also applies after restart. Existing
 occurrence receipts prevent duplicate admission, and editing or deleting a
