@@ -31,7 +31,7 @@ func (m *CflSnapshot) Snapshot(source *dagger.Directory, stagedManifest *dagger.
 pnpm install --frozen-lockfile --store-dir /pnpm/store
 pnpm check
 pnpm build
-pnpm test
+CFL_PARTNER_TEST_CONCURRENCY=2 pnpm test
 node scripts/snapshot-apply-stage.mjs /tmp/cfl-staged-package.json "$CFL_SOURCE_SHA"
 mkdir /out
 pnpm release:prepare /out --strict
