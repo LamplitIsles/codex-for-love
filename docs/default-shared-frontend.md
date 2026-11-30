@@ -10,9 +10,9 @@ unchanged. No migration, alias, old UI fallback or asset override is supported.
 ## Published contracts and complete artifacts
 
 CFL uses Node 24 and its pinned pnpm. `lamplit-app.sha` identifies the full App
-commit; `lamplit-contracts.sha256` independently pins the SHA-256 of the public
-`lamplit-contracts-<SHA>.tar.gz` GitHub release asset at
-`https://github.com/LamplitIsles/lamplit-app/releases/download/app-<SHA>/lamplit-contracts-<SHA>.tar.gz`.
+commit; `lamplit-contracts.sha256` independently pins the SHA-256 of the
+`lamplit-contracts-<SHA>.tar.gz` Forgejo Generic package at
+`https://code.sfang.space/api/packages/LamplitIsles/generic/lamplit-app/<SHA>/lamplit-contracts-<SHA>.tar.gz`.
 The commit identifies origin;
 the digest authenticates the downloaded bytes. Preparation verifies both before
 materializing the package into ignored `.generated/shared-app`. It checks exports,
@@ -28,8 +28,10 @@ pnpm build
 pnpm test
 ```
 
-The initial command disables pnpm's automatic install because the contracts
-workspace must exist before frozen installation. `--strict` remains accepted;
+Set `FORGEJO_PACKAGES_TOKEN` in the environment to a token with read access to
+the App Generic package before preparation. The initial command disables pnpm's
+automatic install because the contracts workspace must exist before frozen
+installation. `--strict` remains accepted;
 all preparations now require the exact published pin and digest. Update both
 pins only after reviewing the App commit and independently verifying the package
 file digest; compare the published frontend's contracts, retain attribution and

@@ -9,7 +9,7 @@ import (
 type CflSnapshot struct{}
 
 // Snapshot checks and packages one Git-verified CFL revision using the published pinned App contracts.
-func (m *CflSnapshot) Snapshot(source *dagger.Directory, stagedManifest *dagger.File, revision string) (*dagger.Directory, error) {
+func (m *CflSnapshot) Snapshot(source *dagger.Directory, stagedManifest *dagger.File, revision string, forgejoPackagesToken *dagger.Secret) (*dagger.Directory, error) {
 	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(revision) {
 		return nil, fmt.Errorf("a full CFL commit SHA is required")
 	}
@@ -24,8 +24,10 @@ func (m *CflSnapshot) Snapshot(source *dagger.Directory, stagedManifest *dagger.
 		WithDirectory("/src/codex-for-love", source).
 		WithFile("/tmp/cfl-staged-package.json", stagedManifest).
 		WithWorkdir("/src/codex-for-love").
+		WithSecretVariable("FORGEJO_PACKAGES_TOKEN", forgejoPackagesToken).
+		WithExec([]string{"pnpm", "--config.verify-deps-before-run=false", "source:prepare", "--strict"}).
+		WithoutSecretVariable("FORGEJO_PACKAGES_TOKEN").
 		WithExec([]string{"sh", "-ec", `
-pnpm --config.verify-deps-before-run=false source:prepare --strict
 pnpm install --frozen-lockfile --store-dir /pnpm/store
 pnpm check
 pnpm build

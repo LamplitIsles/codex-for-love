@@ -56,7 +56,7 @@ test('snapshot checkout must match the CI commit before preparation', async () =
 test('Git-verified snapshot build passes only committed source and staged manifest to the builder', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cfl-snapshot-build-'));
   const repo = join(root, 'repo'); const builder = join(root, 'fake-dagger.mjs');
-  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', NODE_DISABLE_COMPILE_CACHE: '1', DAGGER_CLI: builder, _EXPERIMENTAL_DAGGER_RUNNER_HOST: 'tcp://127.0.0.1:1' };
+  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', NODE_DISABLE_COMPILE_CACHE: '1', DAGGER_CLI: builder, _EXPERIMENTAL_DAGGER_RUNNER_HOST: 'tcp://127.0.0.1:1', FORGEJO_PACKAGES_TOKEN: 'fixture-token' };
   try {
     await mkdir(join(repo, 'scripts'), { recursive: true }); await mkdir(join(repo, 'packages/codex-for-love'), { recursive: true }); await mkdir(join(repo, 'dagger'));
     await writeFile(join(repo, 'dagger/dagger.json'), '{}');
@@ -73,6 +73,7 @@ test('Git-verified snapshot build passes only committed source and staged manife
 import assert from 'node:assert/strict'; import {createHash} from 'node:crypto'; import {mkdir,readFile,writeFile} from 'node:fs/promises'; import {join} from 'node:path';
 const args=process.argv.slice(2); const option=name=>args.find(x=>x.startsWith(name+'='))?.slice(name.length+1);
 assert.equal(args[0],'call'); assert.equal(args[2],'snapshot'); assert.equal(option('--revision'),${JSON.stringify(sha)});
+assert.equal(option('--forgejo-packages-token'),'env:FORGEJO_PACKAGES_TOKEN'); assert.equal(process.env.FORGEJO_PACKAGES_TOKEN,'fixture-token'); assert.equal(args.includes('fixture-token'),false);
 const source=option('--source'), staged=JSON.parse(await readFile(option('--staged-manifest'),'utf8'));
 const original=JSON.parse(await readFile(join(source,'packages/codex-for-love/package.json'),'utf8'));
 assert.equal(original.version,'0.1.0-beta.0'); assert.equal(staged.version,'0.1.0-beta.0.snapshot.g'+${JSON.stringify(sha)});
@@ -83,6 +84,8 @@ await writeFile(join(out,'snapshot.tgz'),bytes); await writeFile(join(out,'snaps
     const script = join(repo, 'scripts/snapshot-build.sh');
     const noEngine = spawnSync('sh', [script], { cwd: repo, env: { ...env, CI_COMMIT_SHA: sha, _EXPERIMENTAL_DAGGER_RUNNER_HOST: '' }, encoding: 'utf8' });
     assert.notEqual(noEngine.status, 0); assert.match(noEngine.stderr, /Select the existing Dagger engine/);
+    const noToken = spawnSync('sh', [script], { cwd: repo, env: { ...env, CI_COMMIT_SHA: sha, FORGEJO_PACKAGES_TOKEN: '' }, encoding: 'utf8' });
+    assert.notEqual(noToken.status, 0); assert.match(noToken.stderr, /Forgejo packages token/);
     const mismatch = spawnSync('sh', [script], { cwd: repo, env: { ...env, CI_COMMIT_SHA: 'a'.repeat(40) }, encoding: 'utf8' });
     assert.notEqual(mismatch.status, 0); assert.match(mismatch.stderr, /does not match CI_COMMIT_SHA/);
     await writeFile(join(repo, 'packages/codex-for-love/package.json'), JSON.stringify({ ...manifest, version: '9.0.0' }));

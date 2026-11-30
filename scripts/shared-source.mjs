@@ -19,8 +19,16 @@ export async function readDigest(path = join(root, 'lamplit-contracts.sha256')) 
   return digest;
 }
 export function downloadContracts(pin, archive, execute = execFileSync) {
-  const url = `https://github.com/LamplitIsles/lamplit-app/releases/download/app-${pin}/lamplit-contracts-${pin}.tar.gz`;
-  execute('curl', ['--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https', '--max-time', '120', '--max-filesize', '134217728', '--output', archive, url], { stdio: 'inherit' });
+  const token = process.env.FORGEJO_PACKAGES_TOKEN;
+  if (!token) throw new Error('Missing FORGEJO_PACKAGES_TOKEN for App contracts download');
+  if (!/^[A-Za-z0-9._~+/-]+=*$/u.test(token)) throw new Error('Invalid FORGEJO_PACKAGES_TOKEN');
+  const url = `https://code.sfang.space/api/packages/LamplitIsles/generic/lamplit-app/${pin}/lamplit-contracts-${pin}.tar.gz`;
+  const env = { ...process.env }; delete env.FORGEJO_PACKAGES_TOKEN;
+  try {
+    execute('curl', ['--disable', '--config', '-', '--fail', '--silent', '--location', '--proto', '=https', '--proto-redir', '=https', '--max-time', '120', '--max-filesize', '134217728', '--output', archive, url], {
+      input: `header = "Authorization: token ${token}"\n`, env, stdio: ['pipe', 'ignore', 'ignore'],
+    });
+  } catch { throw new Error('App contracts download failed; check Forgejo package access and network'); }
 }
 export function identity(directory = root) {
   const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8' }).trim();

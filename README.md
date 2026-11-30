@@ -536,7 +536,8 @@ The direction is companion autonomy without hidden automation, and continuity wi
 
 ## From source
 
-Use Node 24 and the pnpm version pinned in [`package.json`](package.json):
+Use Node 24 and the pnpm version pinned in [`package.json`](package.json).
+Set `FORGEJO_PACKAGES_TOKEN` in the environment to a token with read access to the [App Generic package](docs/default-shared-frontend.md).
 
 ```bash
 pnpm --config.verify-deps-before-run=false source:prepare

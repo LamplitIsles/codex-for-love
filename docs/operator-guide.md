@@ -674,8 +674,9 @@ still running 6881. Those observations describe that older deployment, not the
 new artifact path.
 
 Woodpecker requires the `forgejo_packages_token` secret with package publication
-access for LamplitIsles. The publisher authenticates directly against the npm
-package registry; it does not require `read:user`. If the registry rejects the
+access for LamplitIsles and read access to the App Generic package. The build
+passes it as a Dagger secret only to contract preparation. The publisher
+authenticates directly against the npm package registry; it does not require `read:user`. If the registry rejects the
 request, inspect the token's package scope and account and organization access
 before retrying.
 Publication serializes its own main workflows, verifies the current
@@ -691,7 +692,8 @@ capacity and CI access must be verified independently.
 
 To run the same snapshot build locally, select that existing engine with
 `_EXPERIMENTAL_DAGGER_RUNNER_HOST`, use the 0.21.7 Dagger CLI, and set
-`CI_COMMIT_SHA` to the clean checkout's full HEAD before running
+`CI_COMMIT_SHA` to the clean checkout's full HEAD and `FORGEJO_PACKAGES_TOKEN`
+to a token with App Generic package read access before running
 `sh scripts/snapshot-build.sh`. It creates `.snapshot-artifacts` and refuses an
 existing directory; retain or remove only output from your own previous run.
 The result is checked and packed once, but the local command does not publish it.
