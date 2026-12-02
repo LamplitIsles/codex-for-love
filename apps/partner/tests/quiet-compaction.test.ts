@@ -109,6 +109,8 @@ test('definite official admission refusal returns false without an execution or 
 for (const shared of [false, true]) {
   test(`${shared ? 'shared' : 'native'} pending human admission refuses immediate compact without queuing`, async () => {
     const h = await quietCompactionFixture('');
+    const processed = new Set<string>();
+    const unsubscribe = h.partner.subscribeHistory(turnId => processed.add(turnId));
     try {
       const id = crypto.randomUUID();
       const submission = shared ? h.partner.submitNativeDelivery({ operationId: id, text: 'first queued text' }) : h.partner.submit(id, 'first queued text');
@@ -116,13 +118,23 @@ for (const shared of [false, true]) {
       const results = await Promise.allSettled([submission, compact]);
       assert.equal(results[0]!.status, 'fulfilled');
       assert.deepEqual(results[1], { status: 'fulfilled', value: { sessionId: 'fixture-session', accepted: false } });
-      await eventually(async () => (await h.partner.snapshot()).results.some(result => result.chatStatus === 'completed'));
+      const observed: { input?: { id: string; content: Array<{ type: string; text?: string }> } } = {};
+      await eventually(async () => {
+        const native = await h.f.nativeState() as { turns: Array<{ id: string; status: string; items: Array<{ id: string; type: string; clientId?: string; content: Array<{ type: string; text?: string }> }> }> };
+        const turn = native.turns.find(turn => turn.status === 'completed' && turn.items.some(item => item.type === 'userMessage' && item.clientId === id));
+        if (!turn || !processed.has(turn.id)) return false;
+        observed.input = turn.items.find(item => item.type === 'userMessage' && item.clientId === id);
+        const locator = await h.partner.historyStore.inputSegment(id);
+        await h.partner.historyFence();
+        return !!observed.input && locator?.turn_id === turn.id && locator.item_id === observed.input.id
+          && !h.partner.historyActiveTurn() && !h.partner.historyTerminalPending();
+      });
       const state = await h.action({ action: 'state' });
       assert.equal(state.calls, 0); assert.equal(state.executions, 0);
-      assert.equal((await h.partner.snapshot()).messages[0]?.input, 'first queued text');
+      assert.deepEqual(observed.input?.content.filter(part => part.type === 'text').map(part => part.text), ['first queued text']);
       assert.equal((await h.partner.compact({ sessionId: 'fixture-session' })).accepted, true, 'successful admission releases its marker');
       await h.action({ action: 'finish' });
-    } finally { await h.close(); }
+    } finally { unsubscribe(); await h.close(); }
   });
 }
 
