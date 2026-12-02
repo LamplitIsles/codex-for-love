@@ -115,6 +115,7 @@ test('shared reminder keeps native source and ordinary display text', async () =
   const f = await fixture();
   let clock = Date.parse('2026-09-30T00:00:00Z');
   try {
+    await f.holdProvider(true);
     const alarm = createAlarm(partnerPaths(f.workspace).alarms, 'Bring tea', { kind: 'once', at: '2026-09-30T09:00:00+08:00' }, clock);
     clock += 61 * 60_000;
     const partner = await f.createPartner({ now: () => clock });
@@ -122,14 +123,15 @@ test('shared reminder keeps native source and ordinary display text', async () =
     const observed: { message?: ChatMessage } = {};
     await eventually(async () => {
       observed.message = (await backend.read()).messages.find(m => m.source?.kind === 'reminder');
-      return !!observed.message;
+      const active = partner.historyActiveTurn();
+      return !!active && observed.message?.turnId === active;
     });
     const m = observed.message;
     assert.ok(m);
     assert.equal(m.text, 'Bring tea');
     assert.deepEqual(m.source, { kind: 'reminder', reminderId: alarm.id, occurrenceId: m.id });
     assert.equal(m.role, 'user');
-  } finally { await f.close(); }
+  } finally { try { await f.holdProvider(false); } finally { await f.close(); } }
 });
 
 test('reminder text survives native acknowledgement during a snapshot', async () => {

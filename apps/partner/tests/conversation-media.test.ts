@@ -235,28 +235,42 @@ test('media write and cleanup failures revoke the view without breaking chat or 
   const { Store } = await import('../runtime/store.ts');
   const f = await fixture(); const partner = await f.createPartner();
   const index = join(f.workspace, '.lamplit', 'conversation-media.json'), marker = join(f.workspace, '.lamplit', 'thread.json');
-  const originalReplace = Store.prototype.replaceMediaIndexTurn, originalUnlink = fs.unlink;
+  const originalUpdate = Store.prototype.updateLiveMediaMembers, originalUnlink = fs.unlink;
   const mcp = new Client({ name: 'media-fault-test', version: '1' });
   await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../runtime/companion-mcp.ts', import.meta.url)), f.workspace], stderr: 'ignore' }));
   try {
     const sessionId = (await partner.snapshot()).sessionId;
-    Store.prototype.replaceMediaIndexTurn = async function (...args) {
-      if (args[2].includes('voice')) throw Object.assign(new Error('injected media write failure'), { code: 'EIO' });
-      return originalReplace.apply(this, args);
+    await eventually(async () => (await mcp.callTool({ name: 'list_conversation_media', arguments: { kind: 'voice' } })).isError !== true);
+    assert.deepEqual((await readMediaPage(index, marker, sessionId, 'voice')).items, []);
+    let writeFailed = false, ownerRevoked = false;
+    Store.prototype.updateLiveMediaMembers = async function (...args) {
+      if (args[3].upsert.some(entry => entry.kind === 'voice')) {
+        writeFailed = true;
+        throw Object.assign(new Error('injected media write failure'), { code: 'EIO' });
+      }
+      return originalUpdate.apply(this, args);
     };
-    fs.unlink = async (path) => { if (String(path).endsWith('.lock') || String(path).endsWith('.tmp')) throw Object.assign(new Error('injected cleanup failure'), { code: 'EACCES' }); return originalUnlink(path); };
+    fs.unlink = async (path) => {
+      if (String(path).endsWith('.lock') || String(path).endsWith('.tmp')) {
+        // revoke unlocks the owner before attempting to remove this path.
+        if (writeFailed && /conversation-media-[a-f0-9]{32}\.lock$/u.test(String(path))) ownerRevoked = true;
+        throw Object.assign(new Error('injected cleanup failure'), { code: 'EACCES' });
+      }
+      return originalUnlink(path);
+    };
     syncBuiltinESMExports();
-    await partner.submit(crypto.randomUUID(), 'send voice');
-    await eventually(async () => (await partner.snapshot()).results.some(result => result.voices.length > 0));
-    await eventually(async () => { try { await partner.conversationMedia(sessionId, 'voice'); return false; } catch { return true; } });
+    const voiceId = crypto.randomUUID(); await partner.submit(voiceId, 'send voice');
+    await eventually(async () => writeFailed && ownerRevoked);
+    await assert.rejects(partner.conversationMedia(sessionId, 'voice'));
     await assert.rejects(readMediaPage(index, marker, sessionId, 'voice'));
     assert.equal((await mcp.callTool({ name: 'list_conversation_media', arguments: { kind: 'voice' } })).isError, true);
     await eventually(async () => !(await partner.snapshot()).typing);
     const followup = crypto.randomUUID(); await partner.submit(followup, 'chat still works');
     await eventually(async () => (await partner.snapshot()).results.some(result => result.sourceIds.includes(followup) && result.answers.length > 0));
+    for (const id of [voiceId, followup]) assert.equal((await f.requests()).filter(request => request.method === 'turn/start' && (request.params as { clientUserMessageId?: string }).clientUserMessageId === id).length, 1);
     await partner.close();
   } finally {
-    Store.prototype.replaceMediaIndexTurn = originalReplace; fs.unlink = originalUnlink; syncBuiltinESMExports();
+    Store.prototype.updateLiveMediaMembers = originalUpdate; fs.unlink = originalUnlink; syncBuiltinESMExports();
     await mcp.close(); await partner.close(); await f.close();
   }
 });
