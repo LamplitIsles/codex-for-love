@@ -517,6 +517,16 @@ test('accepted group and direct work deliver genuine bounded names and type to n
 test('accepted Post input prioritizes genuine names with bounded escaped ID fallback and stable source identity', async () => {
   const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
   const events: Array<ReturnType<typeof event>> = [], rendered: string[] = [];
+  const assertSource = async (partner: Partner, source: string, expected: string) => {
+    await eventually(async () => !!await partner.historyStore.inputSegment(source));
+    const segment = await partner.historyStore.inputSegment(source);
+    assert.ok(segment);
+    const [item] = await partner.historyItems(segment.turn_id, [segment.item_id]);
+    assert.equal(item?.type, 'userMessage');
+    assert.equal(item?.clientId, source);
+    const text = Array.isArray(item?.content) ? item.content.filter((part: { type?: string }) => part.type === 'text').map((part: { text?: string }) => part.text ?? '').join('') : '';
+    assert.equal(text.slice(segment.text_offset, segment.text_offset + segment.text_length), expected, 'accepted native text projects through existing source location');
+  };
   try {
     let partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
     for (const [index, type] of (['group', 'direct', 'group', 'direct'] as const).entries()) {
@@ -549,8 +559,7 @@ test('accepted Post input prioritizes genuine names with bounded escaped ID fall
       assert.equal(call.clientUserMessageId, postInputId(post.endpoint, e));
       assert.deepEqual(JSON.parse(contextValue(call, 'codex-for-love.post-metadata')).conversation, { id:e.message.conversation.id,native_id:e.message.conversation.native_id,type:e.message.conversation.type });
       for (const [key, value] of Object.entries(call.additionalContext)) if (key.startsWith('codex-for-love.post-authored')) assert.equal(value.kind, 'untrusted');
-      const snapshot = await partner.snapshot();
-      assert(snapshot.messages.some(m => m.input === text), 'accepted native text projects through existing source location');
+      await assertSource(partner, postInputId(post.endpoint, e), text);
       assert.equal((await h.send(e)).status, 202);
     }
     assert.equal(post.requests.filter(r => r.tool === 'list_conversations').length, 4);
@@ -561,11 +570,7 @@ test('accepted Post input prioritizes genuine names with bounded escaped ID fall
     try { await eventually(async () => events.every(event => reader.rows().some(row => row.messageId === postInputId(post.endpoint, event)))); }
     finally { await reader.close(); }
     for (const [index, event] of events.entries()) {
-      const source = postInputId(post.endpoint, event), segment = await partner.historyStore.inputSegment(source);
-      assert.ok(segment);
-      const [item] = await partner.historyItems(segment.turn_id, [segment.item_id]);
-      const text = Array.isArray(item?.content) ? item.content.filter((part: { type?: string }) => part.type === 'text').map((part: { text?: string }) => part.text ?? '').join('') : '';
-      assert.equal(text.slice(segment.text_offset, segment.text_offset + segment.text_length), rendered[index], 'restart preserves exact accepted source text/body');
+      await assertSource(partner, postInputId(post.endpoint, event), rendered[index]!);
     }
     assert.equal((await starts(f)).length, 4, 'restart duplicate does not rewrite or repeat accepted native input');
     assert.equal(post.requests.filter(r => r.tool === 'list_conversations').length, 4);
