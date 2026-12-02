@@ -5,14 +5,14 @@ import { confirmChatPage, confirmChatWindow } from '../runtime/chat-sync-confirm
 import type { openChatSyncWriter } from '../runtime/chat-sync-writer.ts';
 import type { createS2Records } from '../runtime/s2-records.ts';
 
-function fixture(mode: 'rewind' | 'rebase' | 'mismatch') {
+function fixture(mode: 'rewind' | 'rebase' | 'mismatch', rawText = 'synthetic', boundaryText = rawText) {
   const id = JSON.stringify(['s', 'message', -1]);
   let row = { id, sessionId: 's', messageId: 'message', orderKey: 'a', segmentIndex: -1,
     createdAt: 1, turnId: 'turn', operationId: 'message', role: 'user', text: 'synthetic', renderJson: '{}', eventSeq: 'e3' };
   const event = (sequence: string, messageId = 'message') => {
     const seqNum = EventSequenceNumber.Client.fromString(sequence);
     return { name: 'v1.ChatSource', args: { sessionId: 's', messageId, orderKey: 'a', createdAt: 1,
-      turnId: 'turn', operationId: 'message', role: 'user', text: 'synthetic', render: {} }, seqNum,
+      turnId: 'turn', operationId: 'message', role: 'user', text: rawText, render: {} }, seqNum,
     parentSeqNum: EventSequenceNumber.Client.fromGlobal(EventSequenceNumber.Global.make(seqNum.global - 1)), clientId: 'writer', sessionId: 'writer' };
   };
   let opened = 0, yielded = 0, closed = 0;
@@ -35,7 +35,7 @@ function fixture(mode: 'rewind' | 'rebase' | 'mismatch') {
   };
   const boundary = { position: 41, digest: 'a'.repeat(64) };
   const records = {
-    async tailBoundary() { return { boundary, event: LiveStoreEvent.Client.toGlobal(event(row.eventSeq)) }; },
+    async tailBoundary() { const tail = event(row.eventSeq); tail.args.text = boundaryText; return { boundary, event: LiveStoreEvent.Client.toGlobal(tail) }; },
     async verifyBoundary() { return true; },
   };
   return { store, records, boundary, counts: () => ({ opened, yielded, closed }) };
@@ -65,4 +65,18 @@ test('preview confirmation checks only selected rows and rejects a changed confi
   const changed = fixture('mismatch');
   await assert.rejects(confirmChatWindow({ store: changed.store } as unknown as Awaited<ReturnType<typeof openChatSyncWriter>>,
     changed.records as unknown as ReturnType<typeof createS2Records>, 's', [id], new AbortController().signal), /Confirmed chat event changed/);
+});
+
+for (const confirm of [confirmChatPage, confirmChatWindow]) test('confirmation normalizes only row text and keeps the S2 event exact', async () => {
+  const args = (value: ReturnType<typeof fixture>) => [
+    { store: value.store } as unknown as Awaited<ReturnType<typeof openChatSyncWriter>>,
+    value.records as unknown as ReturnType<typeof createS2Records>, 's',
+    confirm === confirmChatPage ? ['message'] : [JSON.stringify(['s', 'message', -1])], new AbortController().signal,
+  ] as const;
+  const good = fixture('rebase', 'syn\u0000thetic');
+  assert.deepEqual(await confirm(...args(good)), good.boundary);
+  const changed = fixture('rebase', 'syn\u0000different');
+  await assert.rejects(confirm(...args(changed)), /Confirmed chat event changed/);
+  const physical = fixture('rebase', 'syn\u0000thetic', 'synthetic');
+  await assert.rejects(confirm(...args(physical)), /Chat sync S2 boundary changed/);
 });

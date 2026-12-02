@@ -20,7 +20,7 @@ export async function nativeSyncReader(partner: Partner) {
   return {
     rows() {
       if (failure) throw new Error(`Native sync failed: ${failure}`);
-      return store.query({ query: 'SELECT messageId,role,text,operationId,turnId,createdAt,orderKey,segmentIndex,renderJson FROM chat_rows WHERE sessionId=? ORDER BY orderKey,segmentIndex', bindValues: [session] }) as Array<{
+      return store.query({ query: 'SELECT messageId,role,displayText AS text,operationId,turnId,createdAt,orderKey,segmentIndex,renderJson FROM chat_rows WHERE sessionId=? ORDER BY orderKey,segmentIndex', bindValues: [session] }) as Array<{
         messageId: string; role: string; text: string; operationId: string | null; turnId: string | null; createdAt: number; orderKey: string; segmentIndex: number; renderJson: string;
       }>;
     },

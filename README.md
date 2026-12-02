@@ -159,6 +159,10 @@ native token. It exposes only the current conversation, and clients send
 messages through the existing command channel. The recent preview is not a
 sync cursor.
 
+When an upgrade changes the chat projection schema, CFL rebuilds derived SQLite
+state from the same event log, and the Node adapter retains the old derived file.
+See [conversation behavior](docs/operator-guide.md#conversation-behavior).
+
 If synchronization is unavailable, the chat sync endpoints return 503 while
 the existing web and command paths remain available. The process log includes
 `chat_sync.unavailable` and a reason. In particular, `record_too_large` means a

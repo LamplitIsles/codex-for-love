@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { EventSequenceNumber, LiveStoreEvent } from '@livestore/common/schema';
+import { normalizeChatDisplayText } from './chat-events.ts';
 import type { openChatSyncWriter } from './chat-sync-writer.ts';
 import type { createS2Records } from './s2-records.ts';
 
@@ -38,6 +39,11 @@ async function confirmedPoint(store: Writer['store'], target: EventSequenceNumbe
   }
 }
 
+function displayArgs(args: unknown) {
+  if (typeof args !== 'object' || args === null || !('text' in args) || typeof args.text !== 'string') return args;
+  return { ...args, text: normalizeChatDisplayText(args.text) };
+}
+
 function expected(row: Row) {
   const common = { sessionId: row.sessionId, messageId: row.messageId, orderKey: row.orderKey, createdAt: row.createdAt,
     turnId: row.turnId, operationId: row.operationId, text: row.text, render: JSON.parse(row.renderJson) as unknown };
@@ -50,7 +56,7 @@ function expected(row: Row) {
 export async function confirmChatWindow(writer: Writer, records: Records, sessionId: string, rowIds: readonly string[], signal: AbortSignal) {
   if (rowIds.length > 30 || new Set(rowIds).size !== rowIds.length) throw new Error('Invalid chat preview');
   const read = () => rowIds.map(id => {
-    const rows = writer.store.query({ query: 'SELECT id,sessionId,messageId,orderKey,segmentIndex,createdAt,turnId,operationId,role,text,renderJson,eventSeq FROM chat_rows WHERE id=?', bindValues: [id] }) as Row[];
+    const rows = writer.store.query({ query: 'SELECT id,sessionId,messageId,orderKey,segmentIndex,createdAt,turnId,operationId,role,displayText AS text,renderJson,eventSeq FROM chat_rows WHERE id=?', bindValues: [id] }) as Row[];
     if (rows.length !== 1 || rows[0]!.sessionId !== sessionId) throw new Error('Chat preview changed');
     return rows[0]!;
   });
@@ -64,7 +70,7 @@ export async function confirmChatWindow(writer: Writer, records: Records, sessio
       max = Math.max(max, sequence.global);
       const event = await confirmedPoint(writer.store, sequence, signal);
       const value = expected(row);
-      if (!EventSequenceNumber.Client.isEqual(event.seqNum, sequence) || event.name !== value.name || !isDeepStrictEqual(event.args, value.args)) {
+      if (!EventSequenceNumber.Client.isEqual(event.seqNum, sequence) || event.name !== value.name || !isDeepStrictEqual(displayArgs(event.args), value.args)) {
         if (!isDeepStrictEqual(before, read())) break;
         throw new Error('Confirmed chat event changed');
       }
@@ -97,7 +103,7 @@ export async function confirmChatPage(writer: Writer, records: Records, sessionI
       let segment = -2, count = 0;
       for (;;) {
         signal.throwIfAborted();
-        const rows = writer.store.query({ query: 'SELECT id,sessionId,messageId,orderKey,segmentIndex,createdAt,turnId,operationId,role,text,renderJson,eventSeq FROM chat_rows WHERE sessionId=? AND orderKey=? AND segmentIndex>? ORDER BY segmentIndex LIMIT 16',
+        const rows = writer.store.query({ query: 'SELECT id,sessionId,messageId,orderKey,segmentIndex,createdAt,turnId,operationId,role,displayText AS text,renderJson,eventSeq FROM chat_rows WHERE sessionId=? AND orderKey=? AND segmentIndex>? ORDER BY segmentIndex LIMIT 16',
           bindValues: [sessionId, first[0]!.orderKey, segment] }) as Row[];
         if (!rows.length) break;
         for (const row of rows) {
@@ -110,8 +116,8 @@ export async function confirmChatPage(writer: Writer, records: Records, sessionI
           if (verify) {
             const event = await confirmedPoint(writer.store, sequence, signal);
             const value = expected(row);
-            if (!EventSequenceNumber.Client.isEqual(event.seqNum, sequence) || event.name !== value.name || !isDeepStrictEqual(event.args, value.args)) {
-              const latest = writer.store.query({ query: 'SELECT id,sessionId,messageId,orderKey,segmentIndex,createdAt,turnId,operationId,role,text,renderJson,eventSeq FROM chat_rows WHERE id=?', bindValues: [row.id] }) as Row[];
+            if (!EventSequenceNumber.Client.isEqual(event.seqNum, sequence) || event.name !== value.name || !isDeepStrictEqual(displayArgs(event.args), value.args)) {
+              const latest = writer.store.query({ query: 'SELECT id,sessionId,messageId,orderKey,segmentIndex,createdAt,turnId,operationId,role,displayText AS text,renderJson,eventSeq FROM chat_rows WHERE id=?', bindValues: [row.id] }) as Row[];
               if (latest.length === 1 && !isDeepStrictEqual(latest[0], row)) throw new RowMoved();
               throw new Error('Confirmed chat event changed');
             }

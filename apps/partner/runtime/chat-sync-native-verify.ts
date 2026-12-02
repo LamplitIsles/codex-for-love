@@ -1,4 +1,5 @@
 import { createReplySegmenter } from '@lamplit/contracts/reply-chunks';
+import { normalizeChatDisplayText } from './chat-events.ts';
 import type { NativeSyncHistory } from './chat.ts';
 import type { NativeChatSyncProgress } from './store.ts';
 
@@ -12,7 +13,7 @@ export function confirmedReplyChanged(sessionId: string, turnId: string, item: R
   if (!matching.length) return false;
   const segments = createReplySegmenter().update({ sessionId, sourceId: item.id, attemptId: item.id }, item.text, true);
   if (segments.status !== 'ok') throw new Error('Native reply cannot be verified');
-  return matching.some(row => segments.segments[row.segmentIndex]?.text !== row.text);
+  return matching.some(row => (segments.segments[row.segmentIndex] === undefined || normalizeChatDisplayText(segments.segments[row.segmentIndex]!.text) !== row.text));
 }
 
 /** Compare only confirmed preview rows whose exact terminal native item is in the newest physical page. */
@@ -43,7 +44,7 @@ export async function nativeConfirmedTailChanged(native: NativeSyncHistory, sess
           const projected = await native.project(shell.turn, items.filter(item => item.type === 'userMessage'), firstSource, false, signal);
           for (const row of matching) {
             const message = projected.find(value => value.id === row.messageId && value.turnId === shell.turn!.id && value.role === 'user');
-            if (message && message.text !== row.text) return true;
+            if (message && normalizeChatDisplayText(message.text) !== row.text) return true;
           }
         }
       } catch (error) {

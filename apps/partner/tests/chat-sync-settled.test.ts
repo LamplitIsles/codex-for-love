@@ -42,7 +42,7 @@ test('late native reply-settled refreshes sync after a held projection race', { 
     await f.streamCommand({ action: 'advance', text: 'unfinished' });
     await eventually(async () => (await real.readSync()).messages.some(message => message.id === item.id && message.text === 'unfinished'));
     await new Promise(resolve => setTimeout(resolve, 100));
-    const rows = () => store.query({ query: 'SELECT messageId, text FROM chat_rows ORDER BY orderKey, segmentIndex', bindValues: [] }) as Array<{ messageId: string; text: string }>;
+    const rows = () => store.query({ query: 'SELECT messageId, displayText AS text FROM chat_rows ORDER BY orderKey, segmentIndex', bindValues: [] }) as Array<{ messageId: string; text: string }>;
     assert(!rows().some(row => row.messageId === item.id));
     armed = true;
     await f.streamCommand({ action: 'event', notification: { method: 'item/completed', params: {

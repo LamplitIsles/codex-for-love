@@ -2,7 +2,7 @@ import { MessageSchema, validate, type ChatMessage } from '@lamplit/contracts';
 import { isDeepStrictEqual } from 'node:util';
 import { createReplySegmenter } from '@lamplit/contracts/reply-chunks';
 import { MAX_RECORD_METERED_BYTES } from '@livestore/sync-s2';
-import { chatSource, replySegmentPublished } from './chat-events.ts';
+import { chatSource, replySegmentPublished, normalizeChatDisplayText } from './chat-events.ts';
 import type { openChatSyncWriter } from './chat-sync-writer.ts';
 
 type Store = Awaited<ReturnType<typeof openChatSyncWriter>>['store'];
@@ -44,7 +44,7 @@ export function createChatPublisher(store: Store, sessionId: string) {
       // ordering index covers all segments after its orderKey is known.
       const first = store.query({ query: 'SELECT orderKey FROM chat_rows WHERE id IN (?, ?)', bindValues: [JSON.stringify([sessionId, message.id, -1]), JSON.stringify([sessionId, message.id, 0])] }) as Array<{ orderKey: string }>;
       if (first.some(row => row.orderKey !== orderKey)) throw new Error('Published chat order changed');
-      const existing = store.query({ query: 'SELECT messageId, orderKey, segmentIndex, text, role, renderJson, operationId, turnId, createdAt FROM chat_rows WHERE sessionId = ? AND orderKey = ? ORDER BY segmentIndex', bindValues: [sessionId, orderKey] }) as Row[];
+      const existing = store.query({ query: 'SELECT messageId, orderKey, segmentIndex, displayText AS text, role, renderJson, operationId, turnId, createdAt FROM chat_rows WHERE sessionId = ? AND orderKey = ? ORDER BY segmentIndex', bindValues: [sessionId, orderKey] }) as Row[];
       if (existing.some(row => row.messageId !== message.id)) throw new Error('Published chat order changed');
       const render = JSON.parse(JSON.stringify({
         ...(message.source === undefined ? {} : { source: message.source }),
@@ -64,7 +64,7 @@ export function createChatPublisher(store: Store, sessionId: string) {
         const projected = segmenter.update({ sessionId, sourceId: message.id, attemptId: message.id }, message.text, message.textState !== 'streaming');
         if (projected.status !== 'ok') throw new Error('Published reply changed');
         for (let i = 0; i < Math.min(existing.length, projected.segments.length); i++) {
-          if (existing[i]!.segmentIndex !== i || existing[i]!.text !== projected.segments[i]!.text) throw new Error('Published reply changed');
+          if (existing[i]!.segmentIndex !== i || existing[i]!.text !== normalizeChatDisplayText(projected.segments[i]!.text)) throw new Error('Published reply changed');
         }
         if (existing.length > projected.segments.length) {
           if (message.textState === 'streaming') return true;
@@ -79,7 +79,7 @@ export function createChatPublisher(store: Store, sessionId: string) {
       if (reply && message.textState === 'streaming') return false;
       if (existing.length) {
         const [row] = existing;
-        if (existing.length !== 1 || row!.segmentIndex !== -1 || row!.text !== message.text || row!.role !== message.role
+        if (existing.length !== 1 || row!.segmentIndex !== -1 || row!.text !== normalizeChatDisplayText(message.text) || row!.role !== message.role
           || row!.operationId !== message.operationId || row!.turnId !== message.turnId || row!.createdAt !== message.createdAt
           || !isDeepStrictEqual(stableRender(JSON.parse(row!.renderJson)), stableRender(render))) throw new Error('Published chat source changed');
         return true;

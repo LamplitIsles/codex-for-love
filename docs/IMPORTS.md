@@ -799,3 +799,13 @@ Its 50 compiled contract files match the separate contracts archive pinned in
 `lamplit-contracts.sha256`. CFL Web reads synced chat history from the local
 LiveStore replica and uses Chord for sending, stopping and delivery receipts.
 [App PR #73](https://code.sfang.space/LamplitIsles/lamplit-app/pulls/73)
+
+## Web display text rebuild (CFL #182, App PR #75)
+
+CFL uses the Apache-2.0 shared App at revision
+`3e2741c952e025315b47205c1d6374b0e2690e0f`. The Forgejo browser
+archive has SHA-256 `d36f591eea20721ca88517d9b4385ca82d6a4c0a478a6759b6fa0150fa05fc20`.
+All 50 compiled contract files match the separate contracts archive pinned in
+`lamplit-contracts.sha256`. The App rebuilds its local LiveStore projection
+from existing events so text after embedded U+0000 remains visible.
+[App PR #75](https://code.sfang.space/LamplitIsles/lamplit-app/pulls/75)

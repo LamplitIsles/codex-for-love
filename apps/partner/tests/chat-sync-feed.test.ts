@@ -94,7 +94,7 @@ test('history backfill and live reply use the same producer and identities', asy
     async readSync() { return view; },
     nativeSync: nativeFixture([[msg('A'), msg('B')], [msg('C')]]),
   } as unknown as SyncChatBackend;
-  const rows = () => store.query({ query: 'SELECT messageId, text FROM chat_rows ORDER BY orderKey, segmentIndex', bindValues: [] }) as Array<{ messageId: string; text: string }>;
+  const rows = () => store.query({ query: 'SELECT messageId, displayText AS text FROM chat_rows ORDER BY orderKey, segmentIndex', bindValues: [] }) as Array<{ messageId: string; text: string }>;
   let invalidated = false;
   const feed = await startChatSyncFeed(backend, { store } as Awaited<ReturnType<typeof openChatSyncWriter>>, 's', 'g', () => { invalidated = true; }, transientProgress('g'));
   try {

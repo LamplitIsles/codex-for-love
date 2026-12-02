@@ -16,7 +16,7 @@ export async function readChatSyncRecent(current: () => Promise<ChatSyncScope | 
   const scope = await current();
   if (!scope?.recentReady) return;
   const { sessionId, generation, writer } = scope;
-  const candidates = writer.store.query({ query: 'SELECT id, sessionId, messageId, orderKey, segmentIndex, createdAt, turnId, operationId, role, text, renderJson FROM chat_rows WHERE sessionId = ? ORDER BY orderKey DESC, segmentIndex DESC LIMIT 31', bindValues: [sessionId] }) as ChatSyncRow[];
+  const candidates = writer.store.query({ query: 'SELECT id, sessionId, messageId, orderKey, segmentIndex, createdAt, turnId, operationId, role, displayText AS text, renderJson FROM chat_rows WHERE sessionId = ? ORDER BY orderKey DESC, segmentIndex DESC LIMIT 31', bindValues: [sessionId] }) as ChatSyncRow[];
   const rows: ChatSyncRow[] = [];
   let bytes = 2; // JSON array brackets
   for (const row of candidates.slice(0, 30)) {

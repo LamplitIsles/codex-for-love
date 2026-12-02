@@ -414,6 +414,14 @@ updates. CFL sets `view.before` to `null`. An older script that calls
 that text and exposes its generic request error instead. History paging on
 other Chord hosts follows each host's contract.
 
+When a chat projection schema changes, the Node LiveStore adapter rebuilds the
+local derived SQLite state from its existing event log under the same store ID.
+The adapter retains the old derived state file. This rebuild is not a reset:
+keep the event log, sync generation, S2 stream and checkpoints, and do not
+resubmit messages whose admission is unknown. The display projection removes
+U+0000 from text; native history and synchronized events retain their original
+content. No automatic cleanup of the old derived state file is performed.
+
 - `POST /api/cancel` interrupts the active official turn. If a submitted input
   has not been acknowledged by official history, its outcome remains unknown;
   it is never silently retried.

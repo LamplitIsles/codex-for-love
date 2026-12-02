@@ -25,7 +25,7 @@ export function createChatSyncController(partner: Partner, state: string, binary
   let work: Promise<void> = Promise.resolve(), cleanup: Promise<void> = Promise.resolve();
   const dispose = async (scope: Active) => { try { await scope.feed.close(); } finally { await scope.writer.close(); } };
   const preview = (writer: Active['writer'], sessionId: string) => writer.store.query({
-    query: 'SELECT id,messageId,eventSeq,orderKey,segmentIndex,turnId,role,text FROM chat_rows WHERE sessionId=? ORDER BY orderKey DESC,segmentIndex DESC LIMIT 30',
+    query: 'SELECT id,messageId,eventSeq,orderKey,segmentIndex,turnId,role,displayText AS text FROM chat_rows WHERE sessionId=? ORDER BY orderKey DESC,segmentIndex DESC LIMIT 30',
     bindValues: [sessionId],
   }) as Array<{ id: string; messageId: string; eventSeq: string; orderKey: string; segmentIndex: number; turnId: string | null; role: string; text: string }>;
   const cancelTailCheck = () => {

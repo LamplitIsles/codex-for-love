@@ -23,3 +23,24 @@ test('confirmed native tail checks only the matching terminal reply segments', a
   assert.equal(await nativeConfirmedTailChanged(fixture([{ type: 'agentMessage', id: 'answer', phase: 'final_answer', text: 'different' }], 'inProgress'), 'session', newer, rows, signal), false);
   assert.equal(await nativeConfirmedTailChanged(fixture([{ type: 'agentMessage', id: 'answer', phase: 'commentary', text: 'different' }]), 'session', newer, rows, signal), false);
 });
+
+test('native tail removes only NUL when comparing reply segments and source rows', async () => {
+  const rows = [
+    { messageId: 'source', turnId: 'turn', role: 'user', segmentIndex: -1, text: '输入后 🌿' },
+    { messageId: 'answer', turnId: 'turn', role: 'agent', segmentIndex: 0, text: '前后.\n' },
+  ];
+  let source = '输入\u0000后 🌿';
+  let answer = '前\u0000后.\n';
+  const native = {
+    async historyTurnPage() { return { turn: { id: 'turn', status: 'completed' } }; },
+    async historyItemPage() { return { items: [{ type: 'agentMessage', id: 'answer', text: answer }, { type: 'userMessage', id: 'source' }], nextCursor: null }; },
+    async sourceItem() { return { turn_id: 'turn', item_id: 'source' }; },
+    async historySourceInItems() { return 'source'; },
+    async project() { return [{ id: 'source', turnId: 'turn', role: 'user', text: source }]; },
+  } as unknown as NativeSyncHistory;
+  assert.equal(await nativeConfirmedTailChanged(native, 'session', newer, rows, signal), false);
+  source = '输入不同后 🌿';
+  assert.equal(await nativeConfirmedTailChanged(native, 'session', newer, rows, signal), true);
+  source = '输入\u0000后 🌿'; answer = '前不同后.\n';
+  assert.equal(await nativeConfirmedTailChanged(native, 'session', newer, rows, signal), true);
+});

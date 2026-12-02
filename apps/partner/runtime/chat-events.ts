@@ -44,7 +44,7 @@ export const chatRows = State.SQLite.table({
     turnId: State.SQLite.text({ nullable: true }),
     operationId: State.SQLite.text({ nullable: true }),
     role: State.SQLite.text(),
-    text: State.SQLite.text(),
+    displayText: State.SQLite.text(),
     renderJson: State.SQLite.text(),
     // Local writer metadata for looking up this event in the confirmed log.
     eventSeq: State.SQLite.text(),
@@ -52,12 +52,17 @@ export const chatRows = State.SQLite.table({
   indexes: [{ name: 'chat_rows_order', columns: ['sessionId', 'orderKey', 'segmentIndex'], isUnique: true }],
 })
 
+export function normalizeChatDisplayText(text: string) {
+  return text.replaceAll('\u0000', '')
+}
+
 function row(value: typeof chatSource.schema.Type | typeof replySegmentPublished.schema.Type,
   { event }: { event: { seqNum: EventSequenceNumber.Client.Composite } }) {
-  const { render, ...data } = value
+  const { render, text, ...data } = value
   const segmentIndex = 'segmentIndex' in data ? data.segmentIndex : -1
   return chatRows.insert({
     ...data, segmentIndex,
+    displayText: normalizeChatDisplayText(text),
     id: JSON.stringify([data.sessionId, data.messageId, segmentIndex]),
     role: 'role' in data ? data.role : 'agent',
     renderJson: JSON.stringify(render),

@@ -26,7 +26,7 @@ test('shared chat events materialize identity, source, media and recent order', 
     assert.deepEqual(rows.map(row => row.eventSeq), ['e1', 'e2', 'e3', 'e4', 'e5']);
     assert.deepEqual(rows.slice(1, 3).map(row => JSON.parse(row.id!)), [['fixture', 'reply', 0], ['fixture', 'reply', 1]]);
     assert.deepEqual(JSON.parse(rows[1]!.renderJson!).files, [file]); assert.deepEqual(JSON.parse(rows[2]!.renderJson!), {});
-    assert.equal(rows[3]!.text, ''); assert.deepEqual(JSON.parse(rows[3]!.renderJson!).files, [file]);
+    assert.equal(rows[3]!.displayText, ''); assert.deepEqual(JSON.parse(rows[3]!.renderJson!).files, [file]);
     assert.equal(JSON.parse(rows[4]!.renderJson!).source.occurrenceId, 'occ');
     const recent = store.query({ query: 'SELECT messageId FROM chat_rows WHERE sessionId = ? ORDER BY orderKey DESC, segmentIndex DESC LIMIT 2', bindValues: ['fixture'] }) as Array<{ messageId: string }>;
     assert.deepEqual(recent.map(row => row.messageId), ['reminder', 'media']);
@@ -50,7 +50,7 @@ test('publisher keeps reply segments and input identities across repeated observ
     assert.deepEqual(rows.map(row => row.messageId), ['input', 'reply', 'reply', 'media']);
     assert.equal(rows[0]!.operationId, 'op'); assert.equal(JSON.parse(rows[0]!.renderJson!).source.kind, 'reminder');
     assert.deepEqual(JSON.parse(rows[1]!.renderJson!).files, [file]); assert.deepEqual(JSON.parse(rows[2]!.renderJson!), {});
-    assert.equal(rows[3]!.text, ''); assert.deepEqual(JSON.parse(rows[3]!.renderJson!).files, [file]);
+    assert.equal(rows[3]!.displayText, ''); assert.deepEqual(JSON.parse(rows[3]!.renderJson!).files, [file]);
   } finally { await store.shutdownPromise(); }
 });
 
