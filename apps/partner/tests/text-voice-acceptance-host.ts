@@ -31,7 +31,7 @@ export async function textVoiceHost(assets: string, sentenceEvidence?: string) {
         await writeFile(f.appServer.env.FAKE_SERVER_STATE!, JSON.stringify({ threadId: `sentence-${crypto.randomUUID()}`, next: 100, turns }));
       }
     }
-    partner = await f.createPartner(); off = partner.subscribe(() => { for (const listener of listeners) listener(); });
+    partner = await f.createPartner(); off = partner.subscribeChat(() => { for (const listener of listeners) listener(); });
     for (const listener of listeners) listener();
     // Replacing the Partner also replaces its chat subscriptions. Reconnect
     // existing clients only after the new instance is ready.
@@ -119,6 +119,7 @@ export async function textVoiceHost(assets: string, sentenceEvidence?: string) {
   });
   controls.listen(0, '127.0.0.1'); await once(controls, 'listening');
   return { origin: `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, controlUrl: `http://127.0.0.1:${(controls.address() as { port: number }).port}`,
+    currentPartner() { return partner; },
     async close() { off(); await app.close(); await f.close(); await new Promise<void>(done => controls.close(() => done())); } };
 }
 if (process.argv[1] === import.meta.filename) {

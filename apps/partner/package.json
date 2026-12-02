@@ -7,7 +7,6 @@
     "check": "tsc --project ./tsconfig.json",
     "test": "node --test ${CFL_PARTNER_TEST_CONCURRENCY:+--test-concurrency=$CFL_PARTNER_TEST_CONCURRENCY} tests/*.test.ts tests/frontend-cli.test.mjs",
     "test:real-sdk": "node tests/real-sdk-check.mjs",
-    "test:real-import": "node tests/real-import-check.mjs",
     "start": "node runtime/cli.ts serve",
     "cli": "node runtime/cli.ts"
   },
@@ -32,7 +31,6 @@
     "sirv": "^3.0.2",
     "smol-toml": "^1.8.0",
     "ws": "8.22.0",
-    "yaml": "^2.9.1",
     "yauzl": "3.2.0",
     "zod": "^4.6.2"
   },

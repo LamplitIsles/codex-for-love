@@ -51,7 +51,7 @@ function json(response: ServerResponse, value: unknown, status = 200, cacheContr
   response.writeHead(status, { 'content-type': 'application/json', 'cache-control': cacheControl });
   response.end(JSON.stringify(value));
 }
-export function createWebServer(partner: Partner, assets: string, options: { auth: AuthStore; keetReceiver?: string; heartbeatMs?: number; conversationSearch?: ConversationSearch; chatSync?: ChatSyncProxy }) {
+export function createWebServer(partner: Partner, assets: string, options: { auth: AuthStore; keetReceiver?: string; conversationSearch?: ConversationSearch; chatSync?: ChatSyncProxy }) {
   const serve = sirv(assets, {
     single: false,
     setHeaders(response, pathname) {
@@ -302,10 +302,10 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
       if (path === '/api/chat/file-operations' || path.startsWith('/api/chat/file-operations/')) {
         response.setHeader('cache-control', 'private, no-store');
         response.setHeader('content-security-policy', "sandbox; default-src 'none'");
-        const owner = { ownerId, sessionId: (await partner.snapshot()).sessionId };
+        const owner = { ownerId, sessionId: partner.currentSessionId() };
         const check = () => authorize(request), commit = () => stillAuthorized(request);
         const scopeError = async () => {
-          if (!stillAuthorized(request) || (await partner.snapshot()).sessionId !== owner.sessionId) return 403;
+          if (!stillAuthorized(request) || partner.currentSessionId() !== owner.sessionId) return 403;
           return partner.fileReadAllowed(owner.sessionId, () => stillAuthorized(request)) ? undefined : 403;
         };
         const intakeAllowed = async (manifest: ReturnType<typeof validateManifest>) => {
@@ -367,7 +367,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
           if (activeFileDownloads >= 4) return json(response, { error: 'File downloads busy' }, 503);
           const finishDownload = holdFileDownload(response);
           try {
-            const owner = { ownerId, sessionId: (await partner.snapshot()).sessionId };
+            const owner = { ownerId, sessionId: partner.currentSessionId() };
             const file = await partner.openSharedFile(id, owner);
             if (!file) return json(response, { error: 'Missing file' }, 404);
             try {
@@ -406,7 +406,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         } as RequestInit);
         const result = await imageHttp(webRequest, { upload: value => partner.uploadImages(value, () => authorize(request), () => stillAuthorized(request)), media: (id, variant) => partner.sharedMedia(id, variant) }, async () => {
           if (!await authorize(request)) return null;
-          return { sessionId: (await partner.snapshot()).sessionId, limits: await partner.sharedImageLimits() };
+          return { sessionId: partner.currentSessionId(), limits: await partner.sharedImageLimits() };
         });
         const bytes = Buffer.from(await result!.arrayBuffer());
         if (!stillAuthorized(request)) return unauthorized();
@@ -457,7 +457,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         backend.importZip = async (...args) => { try { return await importZip(...args); } catch (error) { importError = error; throw error; } };
         const result = await stickerHttp(webRequest, backend, async () => {
           if (!await authorize(request)) return null;
-          return { sessionId: (await partner.snapshot()).sessionId };
+          return { sessionId: partner.currentSessionId() };
         });
         const bytes = Buffer.from(await result!.arrayBuffer());
         if (!stillAuthorized(request)) return unauthorized();
@@ -506,12 +506,6 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         try { await partner.ingestKeet(parsed.data); }
         catch { return json(response, { error: 'Keet admission unavailable' }, 503); }
         return json(response, { accepted: true }, 202);
-      }
-      if (path === '/api/session' && request.method === 'GET') {
-        const params = Object.fromEntries(new URL(request.url!, 'http://localhost').searchParams);
-        const cursor = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
-        const options = z.object({ before: cursor.optional(), after: cursor.optional() }).strict().refine(value => value.before === undefined || value.after === undefined).parse(params);
-        return humanJson(await partner.snapshot(options));
       }
       if (path === '/api/conversation-search' && request.method === 'GET') {
         const params = Object.fromEntries(new URL(request.url!, 'http://localhost').searchParams);
@@ -610,7 +604,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         response.end(asset.data); return;
       }
       if (path === '/api/compact' && request.method === 'POST') {
-        const { sessionId } = await partner.snapshot();
+        const sessionId = partner.currentSessionId();
         if (!stillAuthorized(request)) return unauthorized();
         const result = await partner.compact({ sessionId, authorize: () => authorize(request) });
         if (!result.accepted) throw new Error('Cannot compact while the conversation is working');
@@ -620,23 +614,6 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         const { id } = z.object({ id: z.string().min(1).max(300) }).strict().parse(await body(request));
         if (!stillAuthorized(request)) return unauthorized();
         await partner.cancel(id, () => authorize(request)); return humanJson({ ok: true });
-      }
-      if (path === '/api/events' && request.method === 'GET') {
-        if (!stillAuthorized(request)) return unauthorized();
-        response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
-        streams.set(response, request);
-        // Notifications only invalidate the view. Reconnect always obtains an
-        // authoritative snapshot; this stream is not a replayable execution log.
-        const invalidate = () => {
-          if (!response.write('data: changed\n\n')) response.end();
-        };
-        const off = partner.subscribe(invalidate);
-        // Comments are invisible to EventSource consumers.  A named event lets
-        // the page distinguish a live stream from a silently stale carrier.
-        const heartbeat = setInterval(() => response.write('event: heartbeat\ndata: live\n\n'), options.heartbeatMs ?? 15000);
-        invalidate();
-        response.once('close', () => { off(); clearInterval(heartbeat); streams.delete(response); });
-        return;
       }
       json(response, { error: 'Not found' }, 404);
     } catch (error) {

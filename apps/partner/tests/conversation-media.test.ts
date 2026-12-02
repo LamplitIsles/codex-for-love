@@ -1,4 +1,3 @@
-import { olderMessages, startMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
@@ -7,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createCodexChatBackend } from '../runtime/chat.ts';
 import { fixture, eventually } from './fixture.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 import { createWebServer } from './web-server.ts';
 
 test('HTTP and Companion discover the same visible media across pages and restart', async () => {
@@ -22,6 +21,8 @@ test('HTTP and Companion discover the same visible media across pages and restar
   type Item = { messageId: string; createdAt: number; voice?: {id:string}; file?: {attachmentId:string; name:string; availability:string} };
   type Page = { items: Item[]; nextCursor: string | null };
   const sessionId = (await partner.snapshot()).sessionId;
+  const reader = await nativeSyncReader(partner);
+  let readerOpen = true;
   const url = (kind: string, cursor?: string, session = sessionId) => `${origin}/api/conversation-media?${new URLSearchParams({ sessionId: session, kind, ...(cursor ? { cursor } : {}) })}`;
   const http = async (kind: string, cursor?: string) => { const response = await fetch(url(kind, cursor)); assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'private, no-store'); return await response.json() as Page; };
   const companion = async (kind: string, cursor?: string) => {
@@ -37,6 +38,8 @@ test('HTTP and Companion discover the same visible media across pages and restar
     assert.deepEqual((await companion('file')).items, []);
     await partner.submitNativeDelivery({ operationId, text: 'file', files: staged.files.map(item => item.ref) });
     await eventually(async () => (await partner.lookupNativeDelivery(operationId))?.state === 'submitted');
+    await eventually(async () => !(await partner.snapshot()).typing);
+    await partner.historyFence(); await partner.historyIdle();
     await eventually(async () => (await http('file')).items.length === 1);
     const filePage = await http('file');
     assert.equal(filePage.items[0]!.messageId, operationId);
@@ -47,6 +50,7 @@ test('HTTP and Companion discover the same visible media across pages and restar
     await eventually(async () => !(await partner.snapshot()).typing);
     await partner.submit(crypto.randomUUID(), 'send voice');
     await eventually(async () => (await partner.snapshot()).results.some(result => result.voices.length === 35));
+    await partner.historyFence(); await partner.historyIdle();
     const first = await http('voice'), second = await http('voice', first.nextCursor!);
     const all = [...first.items, ...second.items];
     assert.equal(all.length, 35); assert.equal(new Set(all.map(item => item.messageId)).size, 35);
@@ -54,9 +58,8 @@ test('HTTP and Companion discover the same visible media across pages and restar
     const mcpFirst = await companion('voice'), mcpSecond = await companion('voice', mcpFirst.nextCursor!);
     assert.deepEqual([...mcpFirst.items, ...mcpSecond.items], all);
     await eventually(async () => !(await partner.snapshot()).typing);
-    const chat = createCodexChatBackend(partner); await startMessages(chat); const view = await chat.read(); let before = view.before, messages = view.messages;
-    while (before) { const history = await olderMessages(chat, before); messages = [...history.messages, ...messages]; before = history.before; }
-    assert.deepEqual(new Set(all.map(item => item.messageId)), new Set(messages.filter(message => message.voice).map(message => message.id)));
+    await eventually(async () => reader.rows().filter(row => !!JSON.parse(row.renderJson).voice).length === 35);
+    assert.deepEqual(new Set(all.map(item => item.messageId)), new Set(reader.rows().filter(row => !!JSON.parse(row.renderJson).voice).map(row => row.messageId)));
     await mkdir(join(f.workspace, '.lamplit', 'audio'), { recursive: true });
     await writeFile(join(f.workspace, '.lamplit', 'audio', `${all[0]!.voice!.id}.mp3`), 'voice');
     assert.equal(await (await fetch(`${origin}/api/audio/${all[0]!.voice!.id}.mp3`)).text(), 'voice');
@@ -73,7 +76,7 @@ test('HTTP and Companion discover the same visible media across pages and restar
     assert.equal((await pending).status, 401);
     partner.conversationMedia = originalRead; authorized = true;
     authorized = false; assert.equal((await fetch(url('voice'))).status, 401); authorized = true;
-    await app.close(); await partner.close();
+    await reader.close(); readerOpen = false; await app.close(); await partner.close();
     const unavailable = await mcp.callTool({ name: 'list_conversation_media', arguments: { kind: 'voice' } }); assert.equal(unavailable.isError, true);
     partner = await f.createPartner();
     app = createWebServer(partner, join(f.directory, 'assets'), { authorize: (() => authorized) as unknown as () => Promise<boolean> });
@@ -87,13 +90,13 @@ test('HTTP and Companion discover the same visible media across pages and restar
     assert.equal((await http('file')).items[0]!.file!.availability, 'missing');
     assert.equal((await companion('file')).items[0]!.file!.availability, 'missing');
     assert.equal((await fetch(`${origin}/api/chat/files/${staged.files[0]!.ref.attachmentId}`)).status, 404);
-  } finally { await mcp.close(); await app.close(); await partner.close(); await f.close(); }
+  } finally { if (readerOpen) await reader.close(); await mcp.close(); await app.close(); await partner.close(); await f.close(); }
 });
 
 test('file pages use message and attachment identity and reject corrupt or stale scope', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
-  const { createMediaPublisher, mediaKey, readMediaPage } = await import('../runtime/conversation-media.ts');
+  const { createMediaPublisher, mediaKey, readMediaPage } = await import('./media-index-fixture.ts');
   const root = await mkdtemp(join(tmpdir(), 'media-directory-'));
   const index = join(root, 'media.json'), marker = join(root, 'thread.json'), path = join(root, 'original');
   const publisher = await createMediaPublisher(index);
@@ -108,13 +111,12 @@ test('file pages use message and attachment identity and reject corrupt or stale
     assert.equal(items.length, 35); assert.equal(new Set(items.map(item => JSON.stringify([item.messageId, item.file.attachmentId]))).size, 35);
     await assert.rejects(readMediaPage(index, marker, 'current', 'voice', first.nextCursor!));
     await assert.rejects(readMediaPage(index, marker, 'another', 'file'));
-    const staleOwner = JSON.parse(await readFile(index, 'utf8')) as { generation: string };
-    staleOwner.generation = '0'.repeat(32); await writeFile(index, JSON.stringify(staleOwner));
+    await publisher.publishWithGeneration('current', mediaKey(), '0'.repeat(32));
     await assert.rejects(readMediaPage(index, marker, undefined, 'file'));
     await publisher.publish('current', mediaKey(), entries);
     await writeFile(marker, JSON.stringify({ threadId: 'different' }));
     await assert.rejects(readMediaPage(index, marker, undefined, 'file'));
-    await writeFile(marker, JSON.stringify({ threadId: 'current' })); await writeFile(index, '{broken');
+    await writeFile(marker, '{broken');
     await assert.rejects(readMediaPage(index, marker, undefined, 'file'));
   } finally { await publisher.close(); await rm(root, { recursive: true, force: true }); }
 });
@@ -129,12 +131,14 @@ test('unknown file admission remains absent until native history confirms it', a
   try {
     await partner.submitNativeDelivery({ operationId: crypto.randomUUID(), text: 'active' });
     await eventually(async () => (await partner.snapshot()).typing);
+    await partner.historyIdle();
     const staged = await stageTestFiles(partner, sessionId, operationId, [{ id: 'f', name: 'uncertain.txt', mediaType: 'text/plain', bytes: Buffer.from('x') }]);
     await control({ hiddenHistoryClientIds: [operationId] });
     assert.equal(await partner.submitNativeDelivery({ operationId, text: 'uncertain', files: staged.files.map(item => item.ref) }), null);
     await eventually(async () => (await f.requests()).some(request => request.method === 'turn/steer'));
     assert.deepEqual((await partner.conversationMedia(sessionId, 'file')).items, []);
     await partner.close(); partner = await f.createPartner();
+    await partner.historyIdle();
     assert.deepEqual((await partner.conversationMedia(sessionId, 'file')).items, []);
     await control({});
     await eventually(async () => (await partner.lookupNativeDelivery(operationId))?.state === 'submitted');
@@ -150,11 +154,26 @@ test('confirmed failed file admission is excluded after restart', async () => {
   try {
     await partner.submitNativeDelivery({ operationId: crypto.randomUUID(), text: 'active' });
     await eventually(async () => (await partner.snapshot()).typing);
+    const activeTurnId = partner.historyActiveTurn();
+    assert.ok(activeTurnId);
+    await partner.historyFence();
+    await partner.historyIdle();
+    assert.deepEqual((await partner.conversationMedia(sessionId, 'file')).items, []);
     const staged = await stageTestFiles(partner, sessionId, operationId, [{ id: 'f', name: 'failed.mp3', mediaType: 'audio/mpeg', bytes: Buffer.from('x') }]);
     await partner.submitNativeDelivery({ operationId, text: 'failed', files: staged.files.map(item => item.ref) });
     await eventually(async () => (await partner.lookupNativeDelivery(operationId))?.state === 'failed');
+    // The fake also completes the active turn before rejecting this steer.
+    // Wait for that notification and its independently published media pass.
+    await eventually(async () => partner.historyActiveTurn() === null);
+    await partner.historyFence();
+    await partner.historyIdle();
+    const generation = await partner.historyStore.chatSyncGeneration(sessionId);
+    const scan = await partner.historyStore.mediaScanState(sessionId, generation);
+    assert.equal(scan.complete, true);
+    assert.equal(scan.latest?.turnId, activeTurnId);
     assert.deepEqual((await partner.conversationMedia(sessionId, 'file')).items, []);
     await partner.close(); partner = await f.createPartner();
+    await partner.historyIdle();
     assert.deepEqual((await partner.conversationMedia(sessionId, 'file')).items, []);
   } finally { await partner.close(); await f.close(); }
 });
@@ -163,7 +182,7 @@ test('a killed publisher cannot validate its old generation and restart reclaims
   const { spawn } = await import('node:child_process');
   const { mkdtemp, readdir, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
-  const { createMediaPublisher, mediaKey, readMediaPage } = await import('../runtime/conversation-media.ts');
+  const { createMediaPublisher, mediaKey, readMediaPage } = await import('./media-index-fixture.ts');
   const root = await mkdtemp(join(tmpdir(), 'media-owner-'));
   const index = join(root, 'media.json'), marker = join(root, 'thread.json');
   await writeFile(marker, JSON.stringify({ threadId: 'session' }));
@@ -171,7 +190,7 @@ test('a killed publisher cannot validate its old generation and restart reclaims
     const publisher = await createMediaPublisher(process.argv[2]);
     await publisher.publish('session', mediaKey(), [{kind:'voice',messageId:'voice',createdAt:1,voice:{id:'a'.repeat(64)}}]);
     process.stdout.write('ready\\n'); setInterval(() => {}, 1000);`;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', script, new URL('../runtime/conversation-media.ts', import.meta.url).href, index], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, new URL('./media-index-fixture.ts', import.meta.url).href, index], { stdio: ['ignore', 'pipe', 'pipe'] });
   let replacement: Awaited<ReturnType<typeof createMediaPublisher>> | undefined;
   try {
     await once(child.stdout!, 'data');
@@ -196,37 +215,40 @@ test('a killed publisher cannot validate its old generation and restart reclaims
   } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await replacement?.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('text-only updates do not rewrite an unchanged media view', async () => {
-  const { stat } = await import('node:fs/promises');
+test('text-only updates preserve the unchanged media view', async () => {
   const f = await fixture(); const partner = await f.createPartner();
-  const index = join(f.workspace, '.lamplit', 'conversation-media.json');
   try {
-    const before = await stat(index);
+    const sessionId = (await partner.snapshot()).sessionId;
+    await partner.historyIdle();
+    const before = await partner.conversationMedia(sessionId, 'voice');
     await partner.submit(crypto.randomUUID(), 'a text-only turn');
     await eventually(async () => { const view = await partner.snapshot(); return !view.typing && view.results.some(result => result.answers.length > 0); });
-    const after = await stat(index);
-    assert.equal(after.ino, before.ino); assert.equal(after.mtimeMs, before.mtimeMs);
+    await partner.historyIdle();
+    assert.deepEqual(await partner.conversationMedia(sessionId, 'voice'), before);
   } finally { await partner.close(); await f.close(); }
 });
 
 test('media write and cleanup failures revoke the view without breaking chat or shutdown', async () => {
   const fs = (await import('node:fs/promises')).default;
   const { syncBuiltinESMExports } = await import('node:module');
-  const { readMediaPage } = await import('../runtime/conversation-media.ts');
+  const { readMediaPage } = await import('./media-index-fixture.ts');
+  const { Store } = await import('../runtime/store.ts');
   const f = await fixture(); const partner = await f.createPartner();
   const index = join(f.workspace, '.lamplit', 'conversation-media.json'), marker = join(f.workspace, '.lamplit', 'thread.json');
-  const originalRename = fs.rename, originalUnlink = fs.unlink;
+  const originalReplace = Store.prototype.replaceMediaIndexTurn, originalUnlink = fs.unlink;
   const mcp = new Client({ name: 'media-fault-test', version: '1' });
   await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../runtime/companion-mcp.ts', import.meta.url)), f.workspace], stderr: 'ignore' }));
   try {
-    const sessionId = (await partner.snapshot()).sessionId, stale = await readFile(index, 'utf8');
-    fs.rename = async (from, to) => { if (to === index) throw Object.assign(new Error('injected media rename failure'), { code: 'EIO' }); return originalRename(from, to); };
+    const sessionId = (await partner.snapshot()).sessionId;
+    Store.prototype.replaceMediaIndexTurn = async function (...args) {
+      if (args[2].includes('voice')) throw Object.assign(new Error('injected media write failure'), { code: 'EIO' });
+      return originalReplace.apply(this, args);
+    };
     fs.unlink = async (path) => { if (String(path).endsWith('.lock') || String(path).endsWith('.tmp')) throw Object.assign(new Error('injected cleanup failure'), { code: 'EACCES' }); return originalUnlink(path); };
     syncBuiltinESMExports();
     await partner.submit(crypto.randomUUID(), 'send voice');
     await eventually(async () => (await partner.snapshot()).results.some(result => result.voices.length > 0));
     await eventually(async () => { try { await partner.conversationMedia(sessionId, 'voice'); return false; } catch { return true; } });
-    assert.equal(await readFile(index, 'utf8'), stale);
     await assert.rejects(readMediaPage(index, marker, sessionId, 'voice'));
     assert.equal((await mcp.callTool({ name: 'list_conversation_media', arguments: { kind: 'voice' } })).isError, true);
     await eventually(async () => !(await partner.snapshot()).typing);
@@ -234,7 +256,7 @@ test('media write and cleanup failures revoke the view without breaking chat or 
     await eventually(async () => (await partner.snapshot()).results.some(result => result.sourceIds.includes(followup) && result.answers.length > 0));
     await partner.close();
   } finally {
-    fs.rename = originalRename; fs.unlink = originalUnlink; syncBuiltinESMExports();
+    Store.prototype.replaceMediaIndexTurn = originalReplace; fs.unlink = originalUnlink; syncBuiltinESMExports();
     await mcp.close(); await partner.close(); await f.close();
   }
 });
@@ -242,7 +264,7 @@ test('media write and cleanup failures revoke the view without breaking chat or 
 test('failure to create the publisher leaves startup and chat usable', async () => {
   const fs = (await import('node:fs/promises')).default;
   const { syncBuiltinESMExports } = await import('node:module');
-  const { readMediaPage } = await import('../runtime/conversation-media.ts');
+  const { readMediaPage } = await import('./media-index-fixture.ts');
   const f = await fixture(); let partner = await f.createPartner();
   const sessionId = (await partner.snapshot()).sessionId;
   await partner.close();
@@ -263,39 +285,40 @@ test('failure to create the publisher leaves startup and chat usable', async () 
 });
 
 test('a retiring publisher holds the writer lock until its pending write drains', async () => {
-  const fs = (await import('node:fs/promises')).default;
-  const { syncBuiltinESMExports } = await import('node:module');
-  const { tmpdir } = await import('node:os');
-  const { createMediaPublisher, mediaKey, readMediaPage } = await import('../runtime/conversation-media.ts');
-  const root = await fs.mkdtemp(join(tmpdir(), 'media-retire-'));
-  const index = join(root, 'media.json'), marker = join(root, 'thread.json');
-  await writeFile(marker, JSON.stringify({ threadId: 'session' }));
-  const publisher = await createMediaPublisher(index); const key = mediaKey();
-  const originalRename = fs.rename; let release!: () => void, entered!: () => void;
+  const { Store } = await import('../runtime/store.ts');
+  const { createMediaPublisher: createOwner } = await import('../runtime/conversation-media.ts');
+  const { createMediaPublisher, mediaKey, readMediaPage } = await import('./media-index-fixture.ts');
+  const f = await fixture(); const partner = await f.createPartner();
+  const sessionId = (await partner.snapshot()).sessionId;
+  const index = join(f.workspace, '.lamplit', 'conversation-media.json'), marker = join(f.workspace, '.lamplit', 'thread.json');
+  const original = Store.prototype.updateLiveMediaMembers;
+  let release!: () => void, entered!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; });
   const gate = new Promise<void>(resolve => { release = resolve; });
   let replacement: Awaited<ReturnType<typeof createMediaPublisher>> | undefined;
   try {
-    await publisher.publish('session', key, []);
-    fs.rename = async (from, to) => { if (to === index) { entered(); await gate; } return originalRename(from, to); };
-    syncBuiltinESMExports();
-    const pending = publisher.publish('session', key, [{ kind: 'voice', messageId: 'late', createdAt: 1, voice: { id: 'a'.repeat(64) } }]);
-    await started; await publisher.revoke();
-    await assert.rejects(readMediaPage(index, marker, 'session', 'voice'));
-    await assert.rejects(createMediaPublisher(index), /Another media publisher/);
-    release(); await pending; await publisher.close();
-    fs.rename = originalRename; syncBuiltinESMExports();
+    Store.prototype.updateLiveMediaMembers = async function (...args) {
+      if (args[2] && args[3].upsert.some(entry => entry.kind === 'voice')) { entered(); await gate; }
+      return original.apply(this, args);
+    };
+    const sending = partner.submit(crypto.randomUUID(), 'send voice');
+    await started;
+    const closing = partner.close();
+    await eventually(async () => { try { await readMediaPage(index, marker, sessionId, 'voice'); return false; } catch { return true; } });
+    await assert.rejects(createOwner(index), /Another media publisher/);
+    release(); await Promise.allSettled([sending, closing]);
+    Store.prototype.updateLiveMediaMembers = original;
     replacement = await createMediaPublisher(index);
-    await assert.rejects(readMediaPage(index, marker, 'session', 'voice'));
-    await replacement.publish('session', mediaKey(), []);
-    assert.deepEqual((await readMediaPage(index, marker, 'session', 'voice')).items, []);
-  } finally { release(); fs.rename = originalRename; syncBuiltinESMExports(); await publisher.close(); await replacement?.close(); await fs.rm(root, { recursive: true, force: true }); }
+    await assert.rejects(readMediaPage(index, marker, sessionId, 'voice'));
+    await replacement.publish(sessionId, mediaKey(), []);
+    assert.deepEqual((await readMediaPage(index, marker, sessionId, 'voice')).items, []);
+  } finally { release(); Store.prototype.updateLiveMediaMembers = original; await partner.close(); await replacement?.close(); await f.close(); }
 });
 
-test('media cleanup failure does not poison an unrelated image-error event', async () => {
+test('a missing native image artifact does not turn into a global storage failure', async () => {
   const fs = (await import('node:fs/promises')).default;
   const { syncBuiltinESMExports } = await import('node:module');
-  const { readMediaPage } = await import('../runtime/conversation-media.ts');
+  const { readMediaPage } = await import('./media-index-fixture.ts');
   const f = await fixture(); const partner = await f.createPartner();
   const sessionId = (await partner.snapshot()).sessionId;
   const index = join(f.workspace, '.lamplit', 'conversation-media.json'), marker = join(f.workspace, '.lamplit', 'thread.json');
@@ -304,15 +327,18 @@ test('media cleanup failure does not poison an unrelated image-error event', asy
     fs.unlink = async path => { if (String(path).endsWith('.lock')) throw Object.assign(new Error('injected cleanup failure'), { code: 'EACCES' }); return originalUnlink(path); };
     syncBuiltinESMExports();
     const id = crypto.randomUUID(); await partner.submit(id, 'generate image with missing image artifact');
-    await eventually(async () => { const view = await partner.snapshot(); return view.messages.some(message => message.id === id && message.inputError === 'Native image artifact unavailable') && view.results.some(result => result.status === 'completed'); });
-    assert.equal((await partner.snapshot()).storageError, true);
-    await assert.rejects(readMediaPage(index, marker, sessionId, 'voice'));
+    await eventually(async () => { const view = await partner.snapshot(); return !view.typing && view.results.some(result => result.sourceIds.includes(id) && result.status === 'completed'); });
+    assert.equal((await partner.snapshot()).storageError, false);
+    const followup = crypto.randomUUID(); await partner.submit(followup, 'text after missing artifact');
+    await eventually(async () => (await partner.snapshot()).results.some(result => result.sourceIds.includes(followup) && result.answers.length > 0));
+    await partner.historyIdle();
+    assert.deepEqual((await readMediaPage(index, marker, sessionId, 'voice')).items, []);
     await partner.close();
   } finally { fs.unlink = originalUnlink; syncBuiltinESMExports(); await partner.close(); await f.close(); }
 });
 
 test('partial Partner startup releases the acquired publisher generation', async () => {
-  const { createMediaPublisher, readMediaPage } = await import('../runtime/conversation-media.ts');
+  const { createMediaPublisher, readMediaPage } = await import('./media-index-fixture.ts');
   const f = await fixture(); const partner = await f.createPartner();
   const sessionId = (await partner.snapshot()).sessionId;
   const index = join(f.workspace, '.lamplit', 'conversation-media.json'), marker = join(f.workspace, '.lamplit', 'thread.json');
@@ -323,4 +349,39 @@ test('partial Partner startup releases the acquired publisher generation', async
     await assert.rejects(readMediaPage(index, marker, sessionId, 'voice'));
     replacement = await createMediaPublisher(index);
   } finally { await replacement?.close(); await f.close(); }
+});
+
+test('a media page rejects a concurrent membership replacement', async () => {
+  const fs = (await import('node:fs/promises')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { tmpdir } = await import('node:os');
+  const { createMediaPublisher, mediaKey, readMediaPage } = await import('./media-index-fixture.ts');
+  const root = await fs.mkdtemp(join(tmpdir(), 'media-page-race-'));
+  const index = join(root, 'media.json'), marker = join(root, 'thread.json'), file = join(root, 'fixture.txt');
+  await writeFile(marker, JSON.stringify({ threadId: 'session' })); await writeFile(file, 'x');
+  const publisher = await createMediaPublisher(index), key = mediaKey();
+  const entries = [{ kind: 'file' as const, messageId: 'fixture', createdAt: 1,
+    file: { attachmentId: 'a'.repeat(64), name: 'fixture.txt', size: 1, mediaType: 'text/plain', path: file } }];
+  const originalLstat = fs.lstat;
+  let hold = false, entered!: () => void, release!: () => void;
+  let started = new Promise<void>(resolve => { entered = resolve; });
+  let gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await publisher.publish('session', key, entries);
+    fs.lstat = (async (...args: Parameters<typeof fs.lstat>) => {
+      if (hold && args[0] === file) { entered(); await gate; }
+      return originalLstat(...args);
+    }) as typeof fs.lstat;
+    syncBuiltinESMExports();
+    assert.equal((await readMediaPage(index, marker, 'session', 'file')).items.length, 1);
+    hold = true;
+    let pending = readMediaPage(index, marker, 'session', 'file');
+    await started; await publisher.publish('session', key, entries); release();
+    assert.equal((await pending).items.length, 1);
+    started = new Promise<void>(resolve => { entered = resolve; });
+    gate = new Promise<void>(resolve => { release = resolve; });
+    pending = readMediaPage(index, marker, 'session', 'file');
+    await started; await publisher.publish('session', key, []); release();
+    await assert.rejects(pending, /directory changed/);
+  } finally { release(); fs.lstat = originalLstat; syncBuiltinESMExports(); await publisher.close(); await fs.rm(root, { recursive: true, force: true }); }
 });

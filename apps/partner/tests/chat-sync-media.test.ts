@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,6 +12,7 @@ import { stageTestFiles } from './file-fixture.ts';
 import { createChatPublisher } from '../runtime/chat-sync-publisher.ts';
 import { chatSchema } from '../runtime/chat-events.ts';
 import { startChatSyncFeed } from '../runtime/chat-sync-feed.ts';
+import { transientProgress } from './chat-sync-progress-fixture.ts';
 import type { openChatSyncWriter } from '../runtime/chat-sync-writer.ts';
 import { fixture, eventually } from './fixture.ts';
 
@@ -28,30 +30,30 @@ test('generated media keeps its durable reference while availability changes', a
     adapter: makeAdapter({ clientId: 'media-fixture', storage: { type: 'in-memory' } }) });
   let feed: Awaited<ReturnType<typeof startChatSyncFeed>> | undefined;
   try {
-    const image = (await partner.snapshot()).results[0]!.images[0]!;
-    const metadata = await partner.historyStore.imageMetadata(image.id); assert.ok(metadata);
+    const session = partner.historySession(), generation = await partner.historyStore.chatSyncGeneration(session);
+    await eventually(async () => (await partner.historyStore.mediaScanState(session, generation)).complete);
+    const image = { id: createHash('sha256').update(await readFile(nativePath)).digest('hex') };
+    const metadata = (await partner.historyStore.scopedGeneratedImage(partner.historySession(), image.id))?.image; assert.ok(metadata);
     const bytes = await readFile(metadata.path); await unlink(metadata.path);
     const real = createCodexChatBackend(partner);
-    const history = await real.historySync({ kind: 'start', sessionId: partner.historySession() });
-    assert.equal(history.kind, 'start'); if (history.kind !== 'start') throw new Error();
-    const historical = history.records.find(row => row.message.id.startsWith('image:'))!.message;
-    assert.equal(historical.images?.[0]?.availability, 'missing');
-    const live = (await real.read()).messages.find(message => message.id === historical.id)!;
-    assert.equal(live.imageState, 'unknown'); assert.equal(live.images, undefined);
+    assert.equal((await partner.sharedImageRef(image.id))?.availability, 'missing');
     let emit: (() => void) | undefined, failure: string | undefined;
     const backend = { ...real, subscribeSync(listener: (change: ChatChange) => void) {
       const subscription = real.subscribeSync(listener);
       emit = () => listener({ type: 'update', scope: subscription.scope });
       return subscription;
     } } satisfies SyncChatBackend;
-    feed = await startChatSyncFeed(backend, { store } as Awaited<ReturnType<typeof openChatSyncWriter>>, partner.historySession(), history.historyId, reason => { failure = reason; });
+    feed = await startChatSyncFeed(backend, { store } as Awaited<ReturnType<typeof openChatSyncWriter>>, session, generation, reason => { failure = reason; }, transientProgress(generation));
     const rows = () => store.query({ query: 'SELECT messageId, renderJson FROM chat_rows ORDER BY orderKey, segmentIndex', bindValues: [] }) as Array<{ messageId: string; renderJson: string }>;
-    assert.equal(JSON.parse(rows().find(row => row.messageId === historical.id)!.renderJson).images[0].attachmentId, image.id);
+    await eventually(async () => Boolean(failure) || rows().some(row => row.messageId.startsWith('image:')));
+    assert.equal(failure, undefined);
+    const historicalId = rows().find(row => row.messageId.startsWith('image:'))!.messageId;
+    assert.equal(JSON.parse(rows().find(row => row.messageId === historicalId)!.renderJson).images[0].attachmentId, image.id);
     await writeFile(metadata.path, bytes); emit?.();
     const operationId = crypto.randomUUID(); await partner.submit(operationId, 'still publishing');
     await eventually(async () => !!failure || rows().some(row => row.messageId === operationId), 15000);
     assert.equal(failure, undefined); assert.ok(rows().some(row => row.messageId === operationId));
-    assert.equal(JSON.parse(rows().find(row => row.messageId === historical.id)!.renderJson).images[0].attachmentId, image.id);
+    assert.equal(JSON.parse(rows().find(row => row.messageId === historicalId)!.renderJson).images[0].attachmentId, image.id);
   } finally { await feed?.close(); await store.shutdownPromise(); await partner.close(); await f.close(); }
 });
 

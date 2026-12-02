@@ -3,24 +3,48 @@ import type { EventV1 } from './post-contract.ts';
 import { type MatrixEvent, type MatrixContext } from './matrix.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { open, readFile } from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import { closeSync, constants as fsConstants } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import { basename, dirname, resolve } from 'node:path';
 import type { Submission, ImageRef, FileRef } from '@lamplit/contracts';
 import type { MaterializedInputImage } from './images.ts';
-import type { CompactBoundary, ContextObservation } from './continuity.ts';
+import type { ContextObservation } from './continuity.ts';
+import { acquirePrivateFileLockSync } from './private-file-lock.ts';
+import { historyMediaCollection, mediaIndexIdentity, mediaIndexSchema, writeMediaIndex, type LiveMediaMember, type MediaIndexEntry, type MediaIndexView } from './media-index.ts';
+import type { S2Boundary } from './s2-records.ts';
 
 /** UI/domain metadata only. Official Codex owns the conversation transcript. */
 export type MessageMeta = { id: string; created: number; sequence: number; revision: number };
-export type HistoryIndexInput = { messageId: string; turnId: string | null; stable: string };
-export type HistoryIndexEntry = { ordinal: number; messageId: string; turnId: string | null; prefixHash: string };
-export type HistoryIndexState = { historyId: string; head: number; prefixHash: string };
-export function historySeed(sessionId: string, historyId: string): string {
-  return createHash('sha256').update(JSON.stringify(['cfl-history-v1', sessionId, historyId])).digest('hex');
-}
-export function historyPrefix(previous: string, item: HistoryIndexInput): string {
-  return createHash('sha256').update(Buffer.from(previous, 'hex')).update(JSON.stringify([item.messageId, item.turnId, item.stable])).digest('hex');
-}
+type NativeTurnAnchor = { turnId: string; turnCursor: string };
+/** Collected from the newest physical item page of the turn being finished. */
+export type MediaTurnTail = { lastItemId: string | null; lastPageHash: string };
+type MediaPagePosition =
+  | { phase: 'source'; cursor: string | null }
+  | { phase: 'items'; cursor: string | null; firstSourceId: string; sourceOffset: number }
+  | { phase: 'end' };
+export type MediaScanState = {
+  historyId: string;
+  // Native page to resume and latest turn covered can differ when scanning backwards.
+  nextTurnCursor: string | null;
+  latest: (NativeTurnAnchor & MediaTurnTail) | null;
+  complete: boolean;
+  current: (NativeTurnAnchor & { photoCollection: string; pass: string; page: MediaPagePosition }) | null;
+};
+type LivePublication = Extract<MediaIndexView, { kind: 'live' }>;
+type HistoryMediaTarget = { collectionId: string; kinds: readonly MediaIndexEntry['kind'][] };
+export class HistoryScanMismatch extends Error {}
+/** Confirmed publication and local source discovery advance independently. */
+export type NativeChatSyncProgress = {
+  older: { turnCursor: string | null; itemCursor: string | null; done: boolean; afterMessageId: string | null } | null;
+  newer: { turnCursor: string; turnId: string; itemId: string | null; lastMessageId: string | null } | null;
+  search: ({ turnId: string; turnCursor: string } & (
+    { phase: 'discover'; itemCursor: string } | { phase: 'ready'; firstSourceId: string }
+  )) | null;
+  /** null = no remote proof yet; 'empty' = caller observed a zero S2 tail. */
+  upstream: S2Boundary | 'empty' | null;
+};
+
 export type PendingMessage = MessageMeta & { input: string };
 export type DeliveryAttempt = { attempt: number; state: 'unknown' | 'failed' | 'accepted' };
 export type StoredInput = { input: string; images: StoredImage[] };
@@ -38,6 +62,16 @@ export type LocalOutcome = { status: 'attachment-error'; error: string | null };
 export type MessagePageOptions = { before?: number; after?: number };
 export type StoredImage = Omit<MaterializedInputImage, 'data'>;
 export type StoredGeneratedImage = StoredImage;
+type GeneratedImageScope = { sessionId: string; sticker: { id: string; version: string } | null };
+type ScopedGeneratedImage = { image: StoredGeneratedImage; sticker: GeneratedImageScope['sticker'] };
+type ScopedGeneratedImageRow = StoredGeneratedImage & { sticker_id: string | null; sticker_version: string | null };
+
+function scopedGeneratedImage(row: ScopedGeneratedImageRow | undefined): ScopedGeneratedImage | undefined {
+  if (!row) return;
+  const { sticker_id, sticker_version, ...image } = row;
+  return { image, sticker: sticker_id === null || sticker_version === null ? null : { id: sticker_id, version: sticker_version } };
+}
+
 export type StoredFile = { id: string; operation_id: string; owner_id: string; session_id: string; position: number; name: string; media_type: string; size: number; path: string };
 export type StagedFiles = { files: StoredFile[]; refs: FileRef[] };
 export type FileManifest = { sessionId: string; operationId: string; files: Array<{ id: string; name: string; mediaType: string; size: number }> };
@@ -50,6 +84,7 @@ export class FileOperationNotFound extends Error {
   constructor() { super('File operation not found'); }
 }
 export type StagedImages = { images: StoredImage[]; refs: ImageRef[]; variants: Array<({ preview?: never; model?: never } | { preview: string; model: string } | { previewPath: string; modelPath: string }) & { stickerTags?: string[] }> };
+type StagedImageEntry = { image: StoredImage; ref: ImageRef; variant: StagedImages['variants'][number] };
 export type KeetDestination = { groupName: string; kind: 'group' | 'broadcast' | 'dm' };
 export type KeetGroupRecord = { senderLabel: string; text: string; replyTo?: { deviceId: string; seq: number } };
 export type KeetReactionContext = { targetMessageId: { deviceId: string; seq: number }; targetText: string; emoji: string; externalCount: number };
@@ -65,6 +100,11 @@ export type KeetEvent = {
 
 function identityConflict(): Error & { code: 'MESSAGE_IDENTITY_CONFLICT' } {
   return Object.assign(new Error('Message ID already belongs to different content'), { code: 'MESSAGE_IDENTITY_CONFLICT' as const });
+}
+
+function alarmRejection(id: string, sessionId: string): string {
+  if (!id.startsWith('alarm:') || !sessionId) throw new Error('Alarm rejection requires an occurrence and native session');
+  return JSON.stringify({ kind: 'alarm-start-rejected', sessionId });
 }
 
 function fileDirectoryKey(path: string): string | undefined {
@@ -90,17 +130,36 @@ function reactionReceiptKey(destination: KeetDestination, fact: KeetReactionCont
 
 export class Store {
   private readonly db: DatabaseSync;
+  private readonly writerLock: number;
   private writes: Promise<unknown> = Promise.resolve();
-  private closed = false;
+  private closePromise: Promise<void> | undefined;
 
   constructor(path: string) {
-    this.db = new DatabaseSync(path);
+    const writer = acquirePrivateFileLockSync(`${path}.writer.lock`);
+    if (writer === null) throw new Error('Another session store writer is active');
+    this.writerLock = writer;
+    let db: DatabaseSync | undefined;
     try {
-      // One Partner runtime owns the store for its lifetime. The database is
-      // not a model journal; it contains only presentation/domain metadata.
-      this.db.exec('PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+      this.db = db = new DatabaseSync(path);
+      // The writer lock spans this connection. WAL readers can read committed metadata.
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS staged_images (operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS staged_image_attachments (
+          session_id TEXT NOT NULL,
+          attachment_id TEXT NOT NULL,
+          operation_id TEXT NOT NULL REFERENCES staged_images(operation_id) ON DELETE CASCADE,
+          slot INTEGER NOT NULL CHECK(slot >= 0),
+          PRIMARY KEY(session_id,attachment_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS staged_image_attachment_backfill (
+          id INTEGER PRIMARY KEY CHECK(id=1),
+          after_rowid INTEGER NOT NULL,
+          through_rowid INTEGER NOT NULL CHECK(through_rowid >= after_rowid)
+        );
+        INSERT INTO staged_image_attachment_backfill(id,after_rowid,through_rowid)
+          SELECT 1,0,COALESCE((SELECT MAX(rowid) FROM staged_images),0)
+          WHERE NOT EXISTS(SELECT 1 FROM staged_image_attachment_backfill WHERE id=1);
         CREATE TABLE IF NOT EXISTS staged_files (operation_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, session_id TEXT NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS file_upload_operations (
           operation_id TEXT PRIMARY KEY,
@@ -160,17 +219,19 @@ export class Store {
           session_id TEXT NOT NULL PRIMARY KEY CHECK(length(session_id) > 0),
           history_id TEXT NOT NULL CHECK(length(history_id) > 0)
         );
-        CREATE TABLE IF NOT EXISTS chat_history_entries (
-          session_id TEXT NOT NULL REFERENCES chat_history_generations(session_id) ON DELETE CASCADE,
-          ordinal INTEGER NOT NULL CHECK(typeof(ordinal) = 'integer' AND ordinal BETWEEN 1 AND 9007199254740991),
-          message_id TEXT NOT NULL CHECK(length(message_id) > 0),
-          turn_id TEXT,
-          prefix_hash BLOB NOT NULL CHECK(typeof(prefix_hash) = 'blob' AND length(prefix_hash) = 32),
-          PRIMARY KEY(session_id,ordinal),
-          UNIQUE(session_id,message_id)
+        CREATE TABLE IF NOT EXISTS chat_sync_checkpoints (
+          session_id TEXT NOT NULL PRIMARY KEY REFERENCES chat_history_generations(session_id) ON DELETE CASCADE,
+          before_cursor TEXT CHECK(length(before_cursor) > 0),
+          after_message_id TEXT CHECK(length(after_message_id) > 0),
+          newer_after TEXT CHECK(length(newer_after) > 0),
+          newer_message_id TEXT CHECK(length(newer_message_id) > 0),
+          s2_position INTEGER CHECK(s2_position IS NULL OR (typeof(s2_position) = 'integer' AND s2_position BETWEEN 0 AND 9007199254740991)),
+          s2_digest BLOB CHECK(s2_digest IS NULL OR (typeof(s2_digest) = 'blob' AND length(s2_digest) = 32)),
+          source_search TEXT CHECK(source_search IS NULL OR json_valid(source_search)),
+          empty_stream INTEGER NOT NULL DEFAULT 0 CHECK(empty_stream IN (0,1) AND (empty_stream=0 OR s2_position IS NULL)),
+          CHECK((s2_position IS NULL) = (s2_digest IS NULL)),
+          CHECK(s2_position IS NOT NULL OR (after_message_id IS NULL AND newer_message_id IS NULL))
         );
-        CREATE INDEX IF NOT EXISTS chat_history_entries_turn ON chat_history_entries(session_id,turn_id,ordinal)
-          WHERE turn_id IS NOT NULL;
         CREATE TABLE IF NOT EXISTS message_meta (
           sequence INTEGER PRIMARY KEY AUTOINCREMENT,
           id TEXT NOT NULL UNIQUE,
@@ -194,12 +255,6 @@ export class Store {
           status TEXT NOT NULL CHECK(status = 'attachment-error'),
           error TEXT
         );
-        CREATE TABLE IF NOT EXISTS compact_boundaries (
-          id TEXT PRIMARY KEY,
-          anchor_id TEXT,
-          position TEXT NOT NULL CHECK(position IN ('before','after-user','after')),
-          time INTEGER NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS context_observation (
           id INTEGER PRIMARY KEY CHECK(id=1),
           active_tokens INTEGER,
@@ -212,6 +267,7 @@ export class Store {
           media_type TEXT NOT NULL,
           path TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS input_images_path ON input_images(path);
         CREATE TABLE IF NOT EXISTS input_files (
           id TEXT PRIMARY KEY,
           operation_id TEXT NOT NULL,
@@ -232,15 +288,27 @@ export class Store {
           path TEXT NOT NULL,
           PRIMARY KEY(operation_id,id)
         );
+        CREATE TABLE IF NOT EXISTS generated_image_scopes (
+          session_id TEXT NOT NULL CHECK(length(session_id)>0),
+          image_id TEXT NOT NULL,
+          operation_id TEXT NOT NULL,
+          item_id TEXT NOT NULL CHECK(length(item_id)>0),
+          sticker_id TEXT,
+          sticker_version TEXT,
+          PRIMARY KEY(session_id,operation_id,item_id),
+          FOREIGN KEY(operation_id,image_id) REFERENCES generated_images(operation_id,id) ON DELETE CASCADE,
+          CHECK((sticker_id IS NULL AND sticker_version IS NULL) OR
+            (sticker_id IS NOT NULL AND length(sticker_id)>0 AND sticker_version IS NOT NULL AND
+              length(sticker_version)=64 AND sticker_version NOT GLOB '*[^0-9a-f]*'))
+        );
+        CREATE INDEX IF NOT EXISTS generated_image_scopes_image ON generated_image_scopes(session_id,image_id);
+        CREATE INDEX IF NOT EXISTS generated_images_path ON generated_images(path);
+        CREATE INDEX IF NOT EXISTS generated_images_id ON generated_images(id);
         CREATE TABLE IF NOT EXISTS generated_image_items (
           operation_id TEXT NOT NULL,
           item_id TEXT NOT NULL,
           image_id TEXT NOT NULL,
           PRIMARY KEY(operation_id,item_id)
-        );
-        CREATE TABLE IF NOT EXISTS message_revisions (
-          revision INTEGER PRIMARY KEY AUTOINCREMENT,
-          message_id TEXT NOT NULL UNIQUE REFERENCES message_meta(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS post_receipts_v1 (service TEXT NOT NULL, agent TEXT NOT NULL, delivery TEXT NOT NULL, body TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(service,agent,delivery));
         CREATE TABLE IF NOT EXISTS post_sources_v1 (message_id TEXT PRIMARY KEY REFERENCES message_meta(id), service TEXT NOT NULL, canonical_key TEXT NOT NULL UNIQUE, native_key TEXT NOT NULL UNIQUE, event TEXT NOT NULL, media TEXT NOT NULL DEFAULT '{}', ready INTEGER NOT NULL DEFAULT 0);
@@ -249,8 +317,18 @@ export class Store {
         CREATE TABLE IF NOT EXISTS keet_webhook_events (event_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS keet_group_buffers (group_name TEXT PRIMARY KEY, records TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS keet_reaction_receipts (fact_key TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS keet_sources (message_id TEXT PRIMARY KEY REFERENCES message_meta(id) ON DELETE CASCADE, context TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS keet_sources (
+          message_id TEXT PRIMARY KEY REFERENCES message_meta(id) ON DELETE CASCADE,
+          context TEXT NOT NULL,
+          dispatch_state TEXT,
+          dispatch_session TEXT
+        );
+        ${mediaIndexSchema}
       `);
+      const keetColumns = this.db.prepare('PRAGMA table_info(keet_sources)').all();
+      // A pre-upgrade pending source has no proof that its native request was never sent.
+      if (!keetColumns.some(column => column.name === 'dispatch_state')) this.db.exec('ALTER TABLE keet_sources ADD COLUMN dispatch_state TEXT');
+      if (!keetColumns.some(column => column.name === 'dispatch_session')) this.db.exec('ALTER TABLE keet_sources ADD COLUMN dispatch_session TEXT');
       const uploadColumns = this.db.prepare('PRAGMA table_info(file_upload_operations)').all() as Array<{ name: string; type: string; notnull: number }>;
       const directory = uploadColumns.find(column => column.name === 'dir_key');
       if (!directory || directory.type.toUpperCase() !== 'TEXT' || directory.notnull !== 1) throw new Error('Unrecognized file upload directory schema');
@@ -258,12 +336,21 @@ export class Store {
       this.migrateFileSizeLimit();
       this.migrateTimelineSlots();
       this.migrateLegacyDelivery();
-      this.db.exec(`
-        INSERT OR IGNORE INTO message_revisions(message_id)
-          SELECT id FROM message_meta ORDER BY sequence;
-      `);
+      if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='message_revisions'").get()) {
+        // All writers maintain revisions transactionally once this table exists.
+        this.db.exec(`
+          BEGIN IMMEDIATE;
+          CREATE TABLE message_revisions (
+            revision INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id TEXT NOT NULL UNIQUE REFERENCES message_meta(id) ON DELETE CASCADE
+          );
+          INSERT INTO message_revisions(message_id) SELECT id FROM message_meta ORDER BY sequence;
+          COMMIT;
+        `);
+      }
     } catch (error) {
-      this.db.close();
+      try { db?.close(); }
+      finally { closeSync(this.writerLock); }
       throw error;
     }
   }
@@ -412,7 +499,7 @@ export class Store {
   }
 
   private transaction<T>(callback: () => T | Promise<T>, beforeCommit?: () => void): Promise<T> {
-    if (this.closed) return Promise.reject(new Error('Session store is closed'));
+    if (this.closePromise) return Promise.reject(new Error('Session store is closed'));
     const result = this.writes.then(async () => {
       this.db.exec('BEGIN IMMEDIATE');
       try {
@@ -429,11 +516,85 @@ export class Store {
     return result;
   }
 
+  async writeMediaIndex(collectionId: string, entries: readonly MediaIndexEntry[], publish?: MediaIndexView, beforeCommit?: () => void, sessionId?: string): Promise<void> {
+    await this.transaction(() => writeMediaIndex(this.db, collectionId, entries, publish, sessionId), beforeCommit);
+  }
+
+  private liveMediaCollection(sessionId: string, historyId: string): string {
+    if (!this.db.prepare('SELECT 1 FROM chat_history_generations WHERE session_id=? AND history_id=?').get(sessionId, historyId)) {
+      throw new HistoryScanMismatch('Live media generation changed');
+    }
+    return historyMediaCollection(sessionId, historyId);
+  }
+
+  async voiceMembersForItem(sessionId: string, historyId: string, turnId: string, itemId: string, afterEntryId = 0) {
+    if (!Number.isSafeInteger(afterEntryId) || afterEntryId < 0) throw new RangeError('Invalid voice entry cursor');
+    // The turn index also satisfies the rowid ordering but walks unrelated voices.
+    return this.transaction(() => this.db.prepare(`SELECT entry_id AS entryId,message_id AS messageId,created_at AS createdAt
+      FROM chat_media_entries INDEXED BY chat_media_entries_voice_item
+      WHERE collection_id=? AND owner_session=? AND turn_id=? AND kind='voice' AND native_item_id=?
+      AND entry_id>? ORDER BY entry_id LIMIT 8`).all(this.liveMediaCollection(sessionId, historyId), sessionId, turnId, itemId, afterEntryId) as Array<{ entryId: number; messageId: string; createdAt: number }>);
+  }
+
+  /** Apply one observed item's membership changes without inspecting its turn's other members. */
+  async updateLiveMediaMembers(sessionId: string, historyId: string, turnId: string, changes: {
+    remove: readonly LiveMediaMember[];
+    upsert: readonly Exclude<MediaIndexEntry, { kind: 'photo' }>[];
+  }, beforeCommit: () => void): Promise<void> {
+    if (!sessionId || !turnId || [...changes.remove, ...changes.upsert].some(entry =>
+      entry.turnId !== turnId || (entry.kind !== 'file' && entry.kind !== 'voice') || !entry.messageId ||
+      (entry.kind === 'file' && !entry.attachmentId))) {
+      throw new Error('Live media member is outside its turn or missing its identity');
+    }
+    await this.transaction(() => {
+      const collection = this.liveMediaCollection(sessionId, historyId);
+      const remove = this.db.prepare(`DELETE FROM chat_media_entries
+        WHERE collection_id=? AND kind=? AND identity=? AND owner_session=? AND turn_id=?`);
+      for (const entry of changes.remove) remove.run(collection, entry.kind, mediaIndexIdentity(entry), sessionId, turnId);
+
+      // An identity collision is not authority to change an unowned or shared entry.
+      const protectedMember = this.db.prepare(`SELECT 1 FROM chat_media_entries
+        WHERE collection_id=? AND kind=? AND identity=? AND (owner_session IS NOT ? OR turn_id IS NOT ?)`);
+      const owned = changes.upsert.filter(entry => !protectedMember.get(collection, entry.kind, mediaIndexIdentity(entry), sessionId, turnId));
+      if (owned.length) writeMediaIndex(this.db, collection, owned, undefined, sessionId);
+    }, beforeCommit);
+  }
+
+  /** Replace the complete set of the specified media kinds for one observed turn. */
+  async replaceMediaIndexTurn(collectionId: string, turnId: string, kinds: readonly MediaIndexEntry['kind'][],
+    entries: readonly MediaIndexEntry[], sessionId: string, beforeCommit?: () => void): Promise<void> {
+    if (!sessionId || !turnId || !kinds.length || entries.some(entry => entry.turnId !== turnId || !kinds.includes(entry.kind))) {
+      throw new Error('Media replacement contains entries outside its turn or kinds');
+    }
+    await this.transaction(() => {
+      const retained = JSON.stringify(entries.map(entry => [entry.kind, mediaIndexIdentity(entry)]));
+      this.db.prepare(`DELETE FROM chat_media_entries WHERE collection_id=? AND owner_session=? AND turn_id=? AND kind IN (${kinds.map(() => '?').join(',')})
+        AND (kind,identity) NOT IN (SELECT value->>0,value->>1 FROM json_each(?))`).run(collectionId, sessionId, turnId, ...kinds, retained);
+      if (entries.length) writeMediaIndex(this.db, collectionId, entries, undefined, sessionId);
+    }, beforeCommit);
+  }
+
+  /** Discard one batch from a collection after its replacement is published. */
+  async pruneUnpublishedMediaIndex(collectionId: string): Promise<number> {
+    return this.transaction(() => Number(this.db.prepare(`
+      DELETE FROM chat_media_entries WHERE rowid IN (
+        SELECT rowid FROM chat_media_entries WHERE collection_id=?
+        AND NOT EXISTS(SELECT 1 FROM chat_media_publications WHERE collection_id=?) LIMIT 128
+      )
+    `).run(collectionId, collectionId).changes));
+  }
+
   async markChatItemCompleted(turnId: string, itemId: string): Promise<void> {
     await this.transaction(() => { this.db.prepare('INSERT OR IGNORE INTO chat_completed_items(turn_id,item_id) VALUES(?,?)').run(turnId,itemId); });
   }
-  async completedChatItems(turnId: string): Promise<Set<string>> {
-    return this.transaction(() => new Set(this.db.prepare('SELECT item_id FROM chat_completed_items WHERE turn_id=?').all(turnId).map(row => String((row as { item_id: string }).item_id))));
+  async completedChatItems(turnId: string, itemIds?: readonly string[]): Promise<Set<string>> {
+    if (itemIds && itemIds.length > 100) throw new RangeError('Too many native item IDs');
+    return this.transaction(() => {
+      const rows = itemIds
+        ? this.db.prepare('SELECT item_id FROM chat_completed_items WHERE turn_id=? AND item_id IN (SELECT value FROM json_each(?))').all(turnId, JSON.stringify(itemIds))
+        : this.db.prepare('SELECT item_id FROM chat_completed_items WHERE turn_id=?').all(turnId);
+      return new Set(rows.map(row => String(row.item_id)));
+    });
   }
 
   async recordTimelineSlot(sessionId: string, turnId: string, itemId: string, kind: 'user' | 'text' | 'image' | 'voice' | 'ui'): Promise<void> {
@@ -443,73 +604,215 @@ export class Store {
       this.db.prepare('INSERT INTO chat_timeline_slots(session_id,turn_id,item_id,kind,position) SELECT ?,?,?,?,COALESCE(MAX(position)+1,0) FROM chat_timeline_slots WHERE session_id=? AND turn_id=?').run(sessionId, turnId, itemId, kind, sessionId, turnId);
     });
   }
-  async timelineSlots(sessionId: string, turnId: string): Promise<Array<{ itemId: string; kind: 'user' | 'text' | 'image' | 'voice' | 'ui'; position: number }>> {
-    return this.transaction(() => (this.db.prepare('SELECT item_id,kind,position FROM chat_timeline_slots WHERE session_id=? AND turn_id=? ORDER BY position').all(sessionId, turnId) as Array<{ item_id: string; kind: 'user' | 'text' | 'image' | 'voice' | 'ui'; position: number }>).map(row => ({ itemId: row.item_id, kind: row.kind, position: row.position })));
-  }
-
-  /** Reconcile the full finalized projection once after native history hydration. */
-  async reconcileHistoryIndex(sessionId: string, items: readonly HistoryIndexInput[]): Promise<HistoryIndexState> {
+  async timelineSlots(sessionId: string, turnId: string, itemIds?: readonly string[]): Promise<Array<{ itemId: string; kind: 'user' | 'text' | 'image' | 'voice' | 'ui'; position: number }>> {
+    if (itemIds && itemIds.length > 100) throw new RangeError('Too many native item IDs');
     return this.transaction(() => {
-      const generation = this.db.prepare('SELECT history_id FROM chat_history_generations WHERE session_id=?').get(sessionId) as { history_id: string } | undefined;
-      const rows = this.db.prepare('SELECT ordinal,message_id,turn_id,prefix_hash FROM chat_history_entries WHERE session_id=? ORDER BY ordinal').all(sessionId) as Array<{ ordinal: number; message_id: string; turn_id: string | null; prefix_hash: Uint8Array }>;
-      let historyId = generation?.history_id ?? randomUUID();
-      let previous = historySeed(sessionId, historyId);
-      let compatible = !!generation && rows.length <= items.length;
-      for (let i = 0; i < items.length && compatible; i++) {
-        const item = items[i]!; previous = historyPrefix(previous, item);
-        const row = rows[i];
-        if (row && (row.ordinal !== i + 1 || row.message_id !== item.messageId || row.turn_id !== item.turnId || Buffer.from(row.prefix_hash).toString('hex') !== previous)) compatible = false;
-      }
-      if (!compatible) {
-        historyId = randomUUID();
-        this.db.prepare('DELETE FROM chat_history_generations WHERE session_id=?').run(sessionId);
-        this.db.prepare('INSERT INTO chat_history_generations(session_id,history_id) VALUES(?,?)').run(sessionId, historyId);
-      }
-      previous = historySeed(sessionId, historyId);
-      const insert = this.db.prepare('INSERT INTO chat_history_entries(session_id,ordinal,message_id,turn_id,prefix_hash) VALUES(?,?,?,?,?)');
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i]!; previous = historyPrefix(previous, item);
-        if (!compatible || i >= rows.length) insert.run(sessionId, i + 1, item.messageId, item.turnId, Buffer.from(previous, 'hex'));
-      }
-      return { historyId, head: items.length, prefixHash: previous };
+      const rows = itemIds
+        ? this.db.prepare(`SELECT item_id,kind,position FROM json_each(?) AS ids CROSS JOIN chat_timeline_slots AS s
+            WHERE s.session_id=? AND s.turn_id=? AND s.item_id=ids.value ORDER BY s.position`).all(JSON.stringify([...new Set(itemIds)]), sessionId, turnId)
+        : this.db.prepare('SELECT item_id,kind,position FROM chat_timeline_slots WHERE session_id=? AND turn_id=? ORDER BY position').all(sessionId, turnId);
+      return (rows as Array<{ item_id: string; kind: 'user' | 'text' | 'image' | 'voice' | 'ui'; position: number }>)
+        .map(row => ({ itemId: row.item_id, kind: row.kind, position: row.position }));
     });
   }
 
-  /** Append only when the caller's observed head is still the committed head. */
-  async appendHistoryIndex(sessionId: string, expected: HistoryIndexState, items: readonly HistoryIndexInput[]): Promise<HistoryIndexState> {
+  async chatSyncGeneration(sessionId: string): Promise<string> {
     return this.transaction(() => {
-      const generation = this.db.prepare('SELECT history_id FROM chat_history_generations WHERE session_id=?').get(sessionId) as { history_id: string } | undefined;
-      const tail = this.db.prepare('SELECT ordinal,prefix_hash FROM chat_history_entries WHERE session_id=? ORDER BY ordinal DESC LIMIT 1').get(sessionId) as { ordinal: number; prefix_hash: Uint8Array } | undefined;
-      const hash = tail ? Buffer.from(tail.prefix_hash).toString('hex') : generation ? historySeed(sessionId, generation.history_id) : '';
-      if (!generation || generation.history_id !== expected.historyId || (tail?.ordinal ?? 0) !== expected.head || hash !== expected.prefixHash) throw new Error('History index changed during append');
-      const insert = this.db.prepare('INSERT INTO chat_history_entries(session_id,ordinal,message_id,turn_id,prefix_hash) VALUES(?,?,?,?,?)');
-      let previous = hash;
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i]!; previous = historyPrefix(previous, item);
-        insert.run(sessionId, expected.head + i + 1, item.messageId, item.turnId, Buffer.from(previous, 'hex'));
+      const row = this.db.prepare('SELECT history_id FROM chat_history_generations WHERE session_id=?').get(sessionId);
+      if (row) return String(row.history_id);
+      const historyId = randomUUID();
+      this.db.prepare('INSERT INTO chat_history_generations(session_id,history_id) VALUES(?,?)').run(sessionId, historyId);
+      return historyId;
+    });
+  }
+
+  /** Replace the affected session's derived state after an observed native history change. */
+  async replaceChatSyncGeneration(sessionId: string, expectedHistoryId: string, beforeCommit: () => void): Promise<string> {
+    return this.transaction(() => {
+      const historyId = randomUUID();
+      // Updating in place leaves retired index rows in existing databases untouched.
+      const result = this.db.prepare('UPDATE chat_history_generations SET history_id=? WHERE session_id=? AND history_id=?')
+        .run(historyId, sessionId, expectedHistoryId);
+      if (result.changes !== 1) throw new HistoryScanMismatch('History generation changed before rebuild');
+      this.db.prepare('DELETE FROM chat_sync_checkpoints WHERE session_id=?').run(sessionId);
+      this.db.prepare('DELETE FROM chat_media_scan WHERE session_id=?').run(sessionId);
+      this.db.prepare("DELETE FROM chat_media_publications WHERE kind='live' AND session_id=?").run(sessionId);
+      return historyId;
+    }, beforeCommit);
+  }
+
+  private readNativeChatSyncProgress(sessionId: string, historyId: string): NativeChatSyncProgress {
+    const row = this.db.prepare(`
+      SELECT c.before_cursor,c.after_message_id,c.newer_after,c.newer_message_id,c.source_search,c.s2_position,c.s2_digest,c.empty_stream
+      FROM chat_history_generations g LEFT JOIN chat_sync_checkpoints c USING(session_id)
+      WHERE g.session_id=? AND g.history_id=?
+    `).get(sessionId, historyId) as { before_cursor: string | null; after_message_id: string | null; newer_after: string | null;
+      newer_message_id: string | null; source_search: string | null; s2_position: number | null; s2_digest: Uint8Array | null; empty_stream: number | null } | undefined;
+    if (!row) throw new HistoryScanMismatch('Chat sync generation changed');
+    return {
+      older: row.before_cursor === null ? null : { ...JSON.parse(row.before_cursor), afterMessageId: row.after_message_id },
+      newer: row.newer_after === null ? null : { ...JSON.parse(row.newer_after), lastMessageId: row.newer_message_id },
+      search: row.source_search === null ? null : JSON.parse(row.source_search),
+      upstream: row.s2_position === null ? (row.empty_stream ? 'empty' : null)
+        : { position: row.s2_position, digest: Buffer.from(row.s2_digest!).toString('hex') },
+    };
+  }
+
+  async nativeChatSyncProgress(sessionId: string, historyId: string): Promise<NativeChatSyncProgress> {
+    return this.transaction(() => this.readNativeChatSyncProgress(sessionId, historyId));
+  }
+
+  /** A stale page must reconcile with the winning cursor before another attempt. */
+  async advanceNativeChatSync(sessionId: string, historyId: string, expected: NativeChatSyncProgress,
+    change: Partial<NativeChatSyncProgress>): Promise<NativeChatSyncProgress> {
+    return this.transaction(() => {
+      const current = this.readNativeChatSyncProgress(sessionId, historyId);
+      if (!isDeepStrictEqual(current, expected)) throw new HistoryScanMismatch('Chat sync checkpoint changed');
+      const next = { ...current, ...change };
+      if (('older' in change || 'newer' in change) && !change.upstream) throw new HistoryScanMismatch('Missing S2 publication proof');
+      const previous = current.upstream;
+      const proof = next.upstream;
+      const anchor = proof && proof !== 'empty' ? proof : null;
+      if ((anchor && (!Number.isSafeInteger(anchor.position) || anchor.position < 0 || !/^[0-9a-f]{64}$/u.test(anchor.digest)))
+        || (previous && !proof) || (previous && previous !== 'empty' && (!anchor || anchor.position < previous.position
+          || (anchor.position === previous.position && anchor.digest !== previous.digest)))) throw new HistoryScanMismatch('Chat sync S2 boundary changed');
+      const { afterMessageId, ...older } = next.older ?? { afterMessageId: null };
+      const { lastMessageId, ...newer } = next.newer ?? { lastMessageId: null };
+      this.db.prepare(`
+        INSERT INTO chat_sync_checkpoints(session_id,before_cursor,after_message_id,newer_after,newer_message_id,source_search,s2_position,s2_digest,empty_stream)
+        VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(session_id) DO UPDATE SET before_cursor=excluded.before_cursor,after_message_id=excluded.after_message_id,
+          newer_after=excluded.newer_after,newer_message_id=excluded.newer_message_id,source_search=excluded.source_search,
+          s2_position=excluded.s2_position,s2_digest=excluded.s2_digest,empty_stream=excluded.empty_stream
+      `).run(sessionId, next.older ? JSON.stringify(older) : null, afterMessageId, next.newer ? JSON.stringify(newer) : null, lastMessageId,
+        next.search ? JSON.stringify(next.search) : null, anchor?.position ?? null, anchor ? Buffer.from(anchor.digest, 'hex') : null, Number(proof === 'empty'));
+      return next;
+    });
+  }
+
+  private readMediaScan(sessionId: string, historyId: string): MediaScanState {
+    const row = this.db.prepare(`SELECT m.position FROM chat_history_generations g
+      LEFT JOIN chat_media_scan m USING(session_id) WHERE g.session_id=? AND g.history_id=?`).get(sessionId, historyId);
+    if (!row) throw new HistoryScanMismatch('Media scan generation changed');
+    const position = row.position ? JSON.parse(String(row.position)) : { nextTurnCursor: null, latest: null, complete: false, current: null };
+    return { historyId, ...position };
+  }
+
+  async mediaScanState(sessionId: string, historyId: string): Promise<MediaScanState> {
+    return this.transaction(() => this.readMediaScan(sessionId, historyId));
+  }
+
+  private checkMediaScan(sessionId: string, expected: MediaScanState): void {
+    if (!isDeepStrictEqual(this.readMediaScan(sessionId, expected.historyId), expected)) throw new HistoryScanMismatch('Media scan position changed');
+  }
+
+  private saveMediaScan(sessionId: string, next: MediaScanState): MediaScanState {
+    const { historyId: _, ...position } = next;
+    this.db.prepare(`INSERT INTO chat_media_scan(session_id,position) VALUES(?,?)
+      ON CONFLICT(session_id) DO UPDATE SET position=excluded.position`).run(sessionId, JSON.stringify(position));
+    return next;
+  }
+
+  /** Re-entering the same turn after an edit starts a fresh membership pass. */
+  async beginMediaTurn(sessionId: string, expected: MediaScanState, anchor: NativeTurnAnchor, photoCollection: string,
+    guard: () => void): Promise<MediaScanState> {
+    return this.transaction(() => {
+      this.checkMediaScan(sessionId, expected);
+      if (!anchor.turnId || !anchor.turnCursor || !photoCollection || photoCollection === historyMediaCollection(sessionId, expected.historyId)
+        || (expected.current && expected.current.turnId !== anchor.turnId)) throw new HistoryScanMismatch('Invalid media turn');
+      return this.saveMediaScan(sessionId, { ...expected, complete: false, current: { ...anchor, photoCollection,
+        pass: randomUUID(), page: { phase: 'source', cursor: null } } });
+    }, guard);
+  }
+
+  async advanceMediaPage(sessionId: string, expected: MediaScanState, page: MediaPagePosition, entries: readonly MediaIndexEntry[],
+    guard: () => void): Promise<MediaScanState> {
+    return this.transaction(() => {
+      this.checkMediaScan(sessionId, expected);
+      const turn = expected.current;
+      if (!turn || turn.page.phase === 'end' || entries.some(entry => entry.turnId !== turn.turnId)
+        || (page.phase === 'source' && (entries.length || turn.page.phase !== 'source' || !page.cursor))
+        || (page.phase === 'items' && (!page.firstSourceId || !Number.isSafeInteger(page.sourceOffset) || page.sourceOffset < 0
+          || (page.cursor === null && page.sourceOffset !== 0)
+          || (turn.page.phase === 'items' && (turn.page.firstSourceId !== page.firstSourceId || turn.page.sourceOffset > page.sourceOffset))))) {
+        throw new HistoryScanMismatch('Invalid media page');
       }
-      return { historyId: generation.history_id, head: expected.head + items.length, prefixHash: previous };
-    });
+      const live = historyMediaCollection(sessionId, expected.historyId);
+      writeMediaIndex(this.db, turn.photoCollection, entries.filter(entry => entry.kind === 'photo'), undefined, sessionId, turn.pass);
+      writeMediaIndex(this.db, live, entries.filter(entry => entry.kind !== 'photo'), undefined, sessionId, turn.pass);
+      return this.saveMediaScan(sessionId, { ...expected, current: { ...turn, page } });
+    }, guard);
   }
 
-  async historyIndexState(sessionId: string): Promise<HistoryIndexState | undefined> {
+  private staleNativeMedia(sessionId: string, state: MediaScanState, limit: number): number[] {
+    if (state.current?.page.phase !== 'end') throw new HistoryScanMismatch('Media scan has more items');
+    const { turnId, pass, photoCollection } = state.current;
+    return this.unseenTurnMediaIds(sessionId, turnId, pass, [
+      { collectionId: photoCollection, kinds: ['photo'] },
+      { collectionId: historyMediaCollection(sessionId, state.historyId), kinds: ['file', 'voice'] },
+    ], limit);
+  }
+
+  async pruneMediaTurn(sessionId: string, expected: MediaScanState, guard: () => void): Promise<number> {
     return this.transaction(() => {
-      const generation = this.db.prepare('SELECT history_id FROM chat_history_generations WHERE session_id=?').get(sessionId) as { history_id: string } | undefined;
-      if (!generation) return undefined;
-      const tail = this.db.prepare('SELECT ordinal,prefix_hash FROM chat_history_entries WHERE session_id=? ORDER BY ordinal DESC LIMIT 1').get(sessionId) as { ordinal: number; prefix_hash: Uint8Array } | undefined;
-      return { historyId: generation.history_id, head: tail?.ordinal ?? 0, prefixHash: tail ? Buffer.from(tail.prefix_hash).toString('hex') : historySeed(sessionId, generation.history_id) };
-    });
+      this.checkMediaScan(sessionId, expected);
+      return this.removeMediaIds(this.staleNativeMedia(sessionId, expected, 128));
+    }, guard);
   }
 
-  async historyIndexEntries(sessionId: string, after: number, through: number, limit: number, descending = false): Promise<HistoryIndexEntry[]> {
-    return this.transaction(() => (this.db.prepare(`SELECT ordinal,message_id,turn_id,prefix_hash FROM chat_history_entries WHERE session_id=? AND ordinal>? AND ordinal<=? ORDER BY ordinal ${descending ? 'DESC' : 'ASC'} LIMIT ?`).all(sessionId, after, through, limit) as Array<{ ordinal: number; message_id: string; turn_id: string | null; prefix_hash: Uint8Array }>).map(row => ({ ordinal: Number(row.ordinal), messageId: row.message_id, turnId: row.turn_id, prefixHash: Buffer.from(row.prefix_hash).toString('hex') })));
+  /** The owner checks the native end or active boundary before publishing. */
+  private publishScannedMedia(sessionId: string, state: MediaScanState, view: LivePublication): MediaScanState {
+    if (state.current || state.nextTurnCursor !== null || view.sessionId !== sessionId || view.collectionId !== historyMediaCollection(sessionId, state.historyId)) {
+      throw new HistoryScanMismatch('Invalid media publication boundary');
+    }
+    if (state.complete && !this.db.prepare("SELECT 1 FROM chat_media_publications WHERE kind='live' AND session_id=? AND collection_id=?").get(sessionId, view.collectionId)) {
+      throw new HistoryScanMismatch('Completed media scan has no publication');
+    }
+    writeMediaIndex(this.db, view.collectionId, [], view);
+    return { ...state, complete: true };
   }
 
-  async historyIndexPosition(sessionId: string, messageId: string): Promise<HistoryIndexEntry | undefined> {
+  async finishMediaTurn(sessionId: string, expected: MediaScanState, nextTurnCursor: string | null, tail: MediaTurnTail | null,
+    view: LivePublication | undefined, guard: () => void): Promise<MediaScanState> {
     return this.transaction(() => {
-      const row = this.db.prepare('SELECT ordinal,message_id,turn_id,prefix_hash FROM chat_history_entries WHERE session_id=? AND message_id=?').get(sessionId, messageId) as { ordinal: number; message_id: string; turn_id: string | null; prefix_hash: Uint8Array } | undefined;
-      return row && { ordinal: Number(row.ordinal), messageId: row.message_id, turnId: row.turn_id, prefixHash: Buffer.from(row.prefix_hash).toString('hex') };
-    });
+      this.checkMediaScan(sessionId, expected);
+      if (this.staleNativeMedia(sessionId, expected, 1).length) throw new HistoryScanMismatch('Unreconciled media at end of turn');
+      // Older turns can advance without replacing the newest covered native boundary.
+      const turn = expected.current!;
+      if (tail && ((tail.lastItemId !== null && (typeof tail.lastItemId !== 'string' || !tail.lastItemId.length))
+        || !/^[0-9a-f]{64}$/u.test(tail.lastPageHash))) throw new HistoryScanMismatch('Invalid media tail');
+      const latest = tail ? { turnId: turn.turnId, turnCursor: turn.turnCursor, lastItemId: tail.lastItemId, lastPageHash: tail.lastPageHash } : expected.latest;
+      const next = { ...expected, current: null, nextTurnCursor, latest };
+      return this.saveMediaScan(sessionId, view ? this.publishScannedMedia(sessionId, next, view) : next);
+    }, guard);
+  }
+
+  async publishMediaBoundary(sessionId: string, expected: MediaScanState, view: LivePublication, guard: () => void): Promise<MediaScanState> {
+    return this.transaction(() => {
+      this.checkMediaScan(sessionId, expected);
+      return this.saveMediaScan(sessionId, this.publishScannedMedia(sessionId, expected, view));
+    }, guard);
+  }
+
+  private unseenTurnMediaIds(sessionId: string, turnId: string, pass: string, targets: readonly HistoryMediaTarget[], limit: number): number[] {
+    const ids = new Set<number>();
+    for (const { collectionId, kinds } of targets) for (const kind of kinds) {
+      // Two index ranges skip all rows marked by this pass, including when none are stale.
+      for (const op of ['<', '>']) {
+        const rows = this.db.prepare(`SELECT entry_id FROM chat_media_entries
+          WHERE collection_id=? AND owner_session=? AND turn_id=? AND kind=? AND scan_pass ${op} ? LIMIT ?`)
+          .all(collectionId, sessionId, turnId, kind, pass, limit - ids.size);
+        for (const row of rows) ids.add(Number(row.entry_id));
+        if (ids.size === limit) return [...ids];
+      }
+    }
+    return [...ids];
+  }
+
+  private removeMediaIds(ids: readonly number[]): number {
+    const remove = this.db.prepare('DELETE FROM chat_media_entries WHERE entry_id=?');
+    for (const id of ids) remove.run(id);
+    return ids.length;
   }
 
   private async revision(): Promise<number> {
@@ -692,6 +995,8 @@ export class Store {
       if (old) { if (old.session_id !== sessionId || old.fingerprint !== fingerprint) throw identityConflict(); return; }
       if (this.db.prepare('SELECT 1 FROM message_meta WHERE id=? UNION ALL SELECT 1 FROM shared_submissions WHERE operation_id=? LIMIT 1').get(operationId,operationId)) throw identityConflict();
       this.db.prepare('INSERT INTO staged_images(operation_id,session_id,fingerprint,payload) VALUES(?,?,?,?)').run(operationId, sessionId, fingerprint, JSON.stringify(payload));
+      const locate = this.db.prepare('INSERT INTO staged_image_attachments(session_id,attachment_id,operation_id,slot) VALUES(?,?,?,?)');
+      for (const [slot, image] of payload.images.entries()) locate.run(sessionId, image.id, operationId, slot);
     }, beforeCommit);
   }
   async stagedImages(operationId: string, sessionId: string): Promise<StagedImages | undefined> {
@@ -703,23 +1008,70 @@ export class Store {
   async assertImageStageActive(operationId: string): Promise<void> {
     await this.transaction(() => this.assertNotRetired(operationId));
   }
-  async stagedImageRef(id: string, sessionId: string): Promise<{ image: StoredImage; ref: ImageRef } | undefined> {
-    return this.transaction(() => {
-      const rows = this.db.prepare('SELECT payload FROM staged_images WHERE session_id=?').all(sessionId) as Array<{ payload: string }>;
-      for (const row of rows) { const payload = JSON.parse(row.payload) as StagedImages; const index = payload.images.findIndex(image => image.id === id); if (index >= 0) return { image: payload.images[index]!, ref: payload.refs[index]! }; }
-      return undefined;
-    });
+  private readStagedImage(id: string, sessionId: string, operationId: string, withVariant: boolean, slot?: number): StagedImageEntry | undefined {
+    const row = this.db.prepare(`
+      SELECT image.value AS image, json_extract(stage.payload,'$.refs[' || image.key || ']') AS ref,
+        CASE WHEN ? THEN json_extract(stage.payload,'$.variants[' || image.key || ']') END AS variant
+      FROM staged_images AS stage CROSS JOIN json_each(stage.payload,'$.images') AS image
+      WHERE stage.operation_id=? AND stage.session_id=?
+        AND ${slot === undefined ? "json_extract(image.value,'$.id')=?" : 'image.key=?'}
+    `).get(Number(withVariant), operationId, sessionId, slot ?? id);
+    if (typeof row?.image !== 'string' || typeof row.ref !== 'string') return;
+    const image = JSON.parse(row.image) as StoredImage;
+    const ref = JSON.parse(row.ref) as ImageRef;
+    if (image.id !== id || image.operation_id !== operationId || ref.attachmentId !== id) return;
+    return { image, ref, variant: typeof row.variant === 'string' ? JSON.parse(row.variant) : {} };
   }
-  async stagedMedia(id: string, sessionId: string): Promise<{ image: StoredImage; ref: ImageRef; preview?: string; model?: string; stickerTags?: string[] } | undefined> {
-    const entry = await this.transaction(() => {
-      const rows = this.db.prepare('SELECT payload FROM staged_images WHERE session_id=?').all(sessionId) as Array<{ payload: string }>;
-      for (const row of rows) {
-        const payload = JSON.parse(row.payload) as StagedImages;
-        const index = payload.images.findIndex(image => image.id === id);
-        if (index >= 0) return { image: payload.images[index]!, ref: payload.refs[index]!, variant: payload.variants[index]! };
-      }
-      return undefined;
-    });
+
+  private advanceStagedImageBackfill(): boolean {
+    const state = this.db.prepare(`
+      SELECT after_rowid,through_rowid FROM staged_image_attachment_backfill WHERE id=1 AND after_rowid < through_rowid
+    `).get() as { after_rowid: number; through_rowid: number } | undefined;
+    if (!state) return false;
+    const batch = this.db.prepare(`
+      SELECT MAX(rowid) AS last FROM (
+        SELECT rowid FROM staged_images WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT 8
+      )
+    `).get(state.after_rowid, state.through_rowid);
+    const next = Number(batch?.last ?? state.through_rowid);
+    this.db.prepare(`
+      INSERT OR IGNORE INTO staged_image_attachments(session_id,attachment_id,operation_id,slot)
+      SELECT stage.session_id,json_extract(image.value,'$.id'),stage.operation_id,image.key
+      FROM staged_images AS stage CROSS JOIN json_each(stage.payload,'$.images') AS image
+      WHERE stage.rowid>? AND stage.rowid<=? ORDER BY stage.rowid,image.key
+    `).run(state.after_rowid, next);
+    this.db.prepare('UPDATE staged_image_attachment_backfill SET after_rowid=? WHERE id=1').run(next);
+    return true;
+  }
+
+  private async stagedImage(id: string, sessionId: string, withVariant: boolean, operationId?: string): Promise<StagedImageEntry | undefined> {
+    for (;;) {
+      const { entry, advanced } = await this.transaction(() => {
+        if (operationId !== undefined) return { entry: this.readStagedImage(id, sessionId, operationId, withVariant), advanced: false };
+        const location = this.db.prepare('SELECT operation_id,slot FROM staged_image_attachments WHERE session_id=? AND attachment_id=?')
+          .get(sessionId, id) as { operation_id: string; slot: number } | undefined;
+        if (location) return { entry: this.readStagedImage(id, sessionId, location.operation_id, withVariant, location.slot), advanced: false };
+        const committed = this.db.prepare('SELECT operation_id FROM input_images WHERE id=?').get(id);
+        if (typeof committed?.operation_id === 'string') {
+          return { entry: this.readStagedImage(id, sessionId, committed.operation_id, withVariant), advanced: false };
+        }
+        // Only a staged-only reference needs the lazy upgrade. Yield between
+        // transactions so arbitrary legacy staging cannot block the writer.
+        const generated = this.db.prepare('SELECT 1 FROM generated_images WHERE id=? LIMIT 1').get(id);
+        return { entry: undefined, advanced: !generated && this.advanceStagedImageBackfill() };
+      });
+      if (!advanced) return entry;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+
+  async stagedImageRef(id: string, sessionId: string, operationId?: string): Promise<{ image: StoredImage; ref: ImageRef } | undefined> {
+    const entry = await this.stagedImage(id, sessionId, false, operationId);
+    return entry && { image: entry.image, ref: entry.ref };
+  }
+
+  async stagedMedia(id: string, sessionId: string, operationId?: string): Promise<{ image: StoredImage; ref: ImageRef; preview?: string; model?: string; stickerTags?: string[] } | undefined> {
+    const entry = await this.stagedImage(id, sessionId, true, operationId);
     if (!entry) return undefined;
     const variant = entry.variant;
     if (!('previewPath' in variant)) return { image: entry.image, ref: entry.ref, ...variant };
@@ -796,6 +1148,27 @@ export class Store {
     return this.transaction(() => (this.db.prepare('SELECT error FROM rejected_inputs WHERE message_id=?').get(id) as { error: string } | undefined)?.error);
   }
 
+  /** Record only a native rejection that proves this alarm was not accepted. */
+  async recordAlarmRejection(id: string, sessionId: string, beforeCommit: () => void): Promise<boolean> {
+    const rejection = alarmRejection(id, sessionId);
+    return this.transaction(() => Boolean(this.db.prepare(`
+      INSERT INTO rejected_inputs(message_id,error)
+      SELECT ?,? WHERE EXISTS(SELECT 1 FROM pending_inputs WHERE message_id=?)
+        AND NOT EXISTS(SELECT 1 FROM input_segments WHERE message_id=?)
+      ON CONFLICT(message_id) DO UPDATE SET error=excluded.error WHERE rejected_inputs.error=excluded.error
+    `).run(id, rejection, id, id).changes), beforeCommit);
+  }
+
+  /** Before retrying, consume the exact rejection and leave its outcome unknown again. */
+  async claimRejectedAlarm(id: string, sessionId: string, beforeCommit: () => void): Promise<boolean> {
+    const rejection = alarmRejection(id, sessionId);
+    return this.transaction(() => Boolean(this.db.prepare(`
+      DELETE FROM rejected_inputs WHERE message_id=? AND error=?
+        AND EXISTS(SELECT 1 FROM pending_inputs WHERE message_id=?)
+        AND NOT EXISTS(SELECT 1 FROM input_segments WHERE message_id=?)
+    `).run(id, rejection, id, id).changes), beforeCommit);
+  }
+
   /** Atomically make one gateway event durable and, when qualified, create its native input. */
   async hasKeetEvent(eventId: string): Promise<boolean> {
     return this.transaction(() => Boolean(this.db.prepare('SELECT 1 FROM keet_webhook_events WHERE event_id=?').get(eventId)));
@@ -845,7 +1218,7 @@ export class Store {
         ...(row ? { groupContext: groupContext(JSON.parse(row.records) as KeetGroupRecord[]) } : {}),
         ...(reactionLines.length ? { reactionContext: reactionLines.join('\n') } : {}),
       };
-      this.db.prepare('INSERT INTO keet_sources(message_id,context) VALUES(?,?)').run(event.input.id, JSON.stringify(context));
+      this.db.prepare('INSERT INTO keet_sources(message_id,context,dispatch_state) VALUES(?,?,?)').run(event.input.id, JSON.stringify(context), existing ? null : 'queued');
       if (event.destination.kind === 'group') this.db.prepare('DELETE FROM keet_group_buffers WHERE group_name=?').run(event.destination.groupName);
       return true;
     });
@@ -881,6 +1254,27 @@ export class Store {
       return row ? { service: row.service, event: JSON.parse(row.event), media: JSON.parse(row.media), ready: Boolean(row.ready) } : undefined;
     });
   }
+  async keetDispatch(id: string): Promise<{ state: 'queued' | 'unknown' | null; sessionId: string | null } | undefined> {
+    return this.transaction(() => this.db.prepare(`SELECT dispatch_state AS state,dispatch_session AS sessionId
+      FROM keet_sources JOIN pending_inputs USING(message_id) WHERE message_id=?`).get(id) as
+      { state: 'queued' | 'unknown' | null; sessionId: string | null } | undefined);
+  }
+
+  /** Claim a known queued input immediately before its native request. */
+  async beginKeetAdmission(id: string, sessionId: string, beforeCommit?: () => void): Promise<boolean> {
+    if (!sessionId) throw new Error('Keet admission requires a native session');
+    return this.transaction(() => Boolean(this.db.prepare(`UPDATE keet_sources SET dispatch_state='unknown',dispatch_session=?
+      WHERE message_id=? AND dispatch_state='queued' AND (dispatch_session IS NULL OR dispatch_session=?)
+      AND EXISTS(SELECT 1 FROM pending_inputs WHERE message_id=?)`).run(sessionId, id, sessionId, id).changes), beforeCommit);
+  }
+
+  /** Release only a native request known to have been rejected before acceptance. */
+  async releaseRejectedKeetAdmission(id: string, sessionId: string): Promise<boolean> {
+    return this.transaction(() => Boolean(this.db.prepare(`UPDATE keet_sources SET dispatch_state='queued'
+      WHERE message_id=? AND dispatch_session=? AND dispatch_state='unknown'
+      AND EXISTS(SELECT 1 FROM pending_inputs WHERE message_id=?)`).run(id, sessionId, id).changes));
+  }
+
   /** Mark a Post native admission before dispatch; an unknown result must not be replayed. */
   async beginPostAdmission(id: string, sessionId: string): Promise<boolean> {
     return this.transaction(() => {
@@ -1014,11 +1408,17 @@ export class Store {
     this.db.prepare('INSERT OR REPLACE INTO message_revisions(message_id) VALUES(?)').run(id);
   }
 
-  async markObserved(id: string, segment?: Omit<StoredInputSegment, 'message_id'>): Promise<void> {
+  async markObserved(id: string, segment?: Omit<StoredInputSegment, 'message_id'>, sessionId?: string): Promise<void> {
     // Official history owns acknowledged conversational text. Retain only
     // the source-to-item split needed to reconstruct a merged user item;
     // Unresolved legacy and external inputs can retain their pending bodies.
     await this.transaction(() => {
+      if (id.startsWith('keet:webhook:')) {
+        const pending = this.db.prepare(`SELECT dispatch_session FROM keet_sources JOIN pending_inputs USING(message_id)
+          WHERE message_id=?`).get(id);
+        if (pending && (!segment || (pending.dispatch_session !== null && pending.dispatch_session !== sessionId))) throw identityConflict();
+        if (pending) this.db.prepare('UPDATE keet_sources SET dispatch_state=NULL,dispatch_session=NULL WHERE message_id=?').run(id);
+      }
       let changed = false;
       if (segment) {
         const previous = this.db.prepare('SELECT turn_id,item_id,segment_index,text_offset,text_length FROM input_segments WHERE message_id=?').get(id) as Omit<StoredInputSegment, 'message_id'> | undefined;
@@ -1204,6 +1604,11 @@ export class Store {
   async imageAtPath(path: string): Promise<StoredImage | undefined> {
     return this.transaction(() => this.db.prepare('SELECT id,operation_id,name,media_type,path FROM input_images WHERE path=? UNION ALL SELECT id,operation_id,name,media_type,path FROM generated_images WHERE path=? LIMIT 1').get(path, path) as StoredImage | undefined);
   }
+  async inputImageById(id: string): Promise<StoredImage | undefined> {
+    return this.transaction(() => this.db.prepare('SELECT id,operation_id,name,media_type,path FROM input_images WHERE id=?')
+      .get(id) as StoredImage | undefined);
+  }
+
   async imageMetadata(id: string): Promise<StoredImage | undefined> {
     return this.transaction(() => this.db.prepare(`
       SELECT id,operation_id,name,media_type,path FROM input_images WHERE id=?
@@ -1221,13 +1626,41 @@ export class Store {
     `).get(operationId, itemId) as StoredGeneratedImage | undefined);
   }
 
-  async saveGeneratedImage(image: StoredGeneratedImage, itemId: string): Promise<void> {
+  /** A row exists only after native projection established this attachment in the requested session. */
+  async scopedGeneratedImage(sessionId: string, imageId: string): Promise<ScopedGeneratedImage | undefined> {
+    return this.transaction(() => scopedGeneratedImage(this.db.prepare(`
+      SELECT g.id,g.operation_id,g.name,g.media_type,g.path,s.sticker_id,s.sticker_version
+      FROM generated_image_scopes s JOIN generated_images g ON g.operation_id=s.operation_id AND g.id=s.image_id
+      WHERE s.session_id=? AND s.image_id=? ORDER BY s.rowid LIMIT 1
+    `).get(sessionId, imageId) as ScopedGeneratedImageRow | undefined));
+  }
+
+  async scopedGeneratedImageForItem(sessionId: string, operationId: string, itemId: string): Promise<ScopedGeneratedImage | undefined> {
+    return this.transaction(() => scopedGeneratedImage(this.db.prepare(`
+      SELECT g.id,g.operation_id,g.name,g.media_type,g.path,s.sticker_id,s.sticker_version
+      FROM generated_image_scopes s JOIN generated_images g ON g.operation_id=s.operation_id AND g.id=s.image_id
+      WHERE s.session_id=? AND s.operation_id=? AND s.item_id=?
+    `).get(sessionId, operationId, itemId) as ScopedGeneratedImageRow | undefined));
+  }
+
+  async saveGeneratedImage(image: StoredGeneratedImage, itemId: string, verified?: GeneratedImageScope, beforeCommit?: () => void): Promise<void> {
     await this.transaction(() => {
       const previous = this.db.prepare('SELECT name,media_type,path FROM generated_images WHERE operation_id=? AND id=?').get(image.operation_id, image.id) as { name: string; media_type: string; path: string } | undefined;
       this.db.prepare(`
         INSERT INTO generated_images(id,operation_id,name,media_type,path) VALUES(?,?,?,?,?)
         ON CONFLICT(operation_id,id) DO UPDATE SET name=excluded.name,media_type=excluded.media_type,path=excluded.path
       `).run(image.id, image.operation_id, image.name, image.media_type, image.path);
+      if (verified) {
+        const stickerId = verified.sticker?.id ?? null, version = verified.sticker?.version ?? null;
+        const existing = this.db.prepare(`SELECT operation_id,sticker_id,sticker_version FROM generated_image_scopes
+          WHERE session_id=? AND image_id=? LIMIT 1`).get(verified.sessionId, image.id);
+        if (existing && (existing.sticker_id !== stickerId || existing.sticker_version !== version ||
+          (stickerId !== null && existing.operation_id !== image.operation_id))) throw identityConflict();
+        this.db.prepare(`INSERT INTO generated_image_scopes(session_id,image_id,operation_id,item_id,sticker_id,sticker_version)
+          VALUES(?,?,?,?,?,?) ON CONFLICT(session_id,operation_id,item_id) DO UPDATE SET
+            image_id=excluded.image_id,sticker_id=excluded.sticker_id,sticker_version=excluded.sticker_version
+        `).run(verified.sessionId, image.id, image.operation_id, itemId, stickerId, version);
+      }
       const association = this.db.prepare('SELECT image_id FROM generated_image_items WHERE operation_id=? AND item_id=?').get(image.operation_id, itemId) as { image_id: string } | undefined;
       this.db.prepare(`
         INSERT INTO generated_image_items(operation_id,item_id,image_id) VALUES(?,?,?)
@@ -1235,7 +1668,7 @@ export class Store {
       `).run(image.operation_id, itemId, image.id);
       if ((!previous || previous.name !== image.name || previous.media_type !== image.media_type || previous.path !== image.path || association?.image_id !== image.id)
         && this.db.prepare('SELECT 1 FROM message_meta WHERE id=?').get(image.operation_id)) this.addRevision(image.operation_id);
-    });
+    }, beforeCommit);
   }
 
   async generatedImageMetadata(ids?: readonly string[]): Promise<StoredGeneratedImage[]> {
@@ -1261,17 +1694,10 @@ export class Store {
     });
   }
 
-  async saveCompactBoundary(boundary: CompactBoundary): Promise<void> {
-    await this.transaction(() => this.db.prepare('INSERT OR IGNORE INTO compact_boundaries(id,anchor_id,position,time) VALUES(?,?,?,?)').run(boundary.id, boundary.anchorId, boundary.position, boundary.time));
-  }
-
-  async compactBoundaries(): Promise<CompactBoundary[]> {
-    return this.transaction(() => this.db.prepare('SELECT id,anchor_id AS anchorId,position,time FROM compact_boundaries ORDER BY time,id').all() as CompactBoundary[]);
-  }
-
-  async close(): Promise<void> {
-    this.closed = true;
-    await this.writes;
-    this.db.close();
+  close(): Promise<void> {
+    return this.closePromise ??= this.writes.then(() => {
+      try { this.db.close(); }
+      finally { closeSync(this.writerLock); }
+    });
   }
 }

@@ -19,7 +19,7 @@ export async function run(port) {
     assert.equal(createHash('sha256').update(Buffer.from(await response.arrayBuffer())).digest('hex'), expected, path); verified++;
   }
   for (const path of ['/slice', '/slice/', '/management', '/assets/missing.js']) assert.equal((await fetchOwned(path)).status, 404);
-  assert.equal((await fetchOwned('/api/session')).status, 401);
+  assert.equal((await fetchOwned('/api/chat/workspace-image?path=unavailable')).status, 401);
   const canonical = `http://localhost:${port}`;
   const pairOutput = execFileSync(process.execPath, [process.argv[1], 'pair', process.env.CFL_SMOKE_CONFIG], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: 'utf8', timeout: 10000 });
   const pairingCode = pairOutput.match(/Pairing code \(valid for 10 minutes\): ([A-Za-z0-9_-]+)/u)?.[1];
@@ -40,8 +40,17 @@ export async function run(port) {
   const verifiedRegistration = await postAuth('/api/auth/passkey/verify-registration', { createSession: true, response: device.register(challenge) }, [pairingCookie, getCookie(options, 'better-auth.better-auth-passkey')]);
   assert.equal(verifiedRegistration.status, 200);
   const cookie = getCookie(verifiedRegistration, 'better-auth.session_token');
-  const session = await (await fetchOwned('/api/session', { headers: { cookie } })).json(); assert.equal(session.name, 'Mica'); assert.ok(session.sessionId);
-  const sharp = createRequire(new URL('../apps/partner/package.json', import.meta.url))('sharp');
+  const partnerRequire = createRequire(new URL('../apps/partner/package.json', import.meta.url));
+  const { openChat } = await import('../apps/partner/tests/packaged-chat-client.mjs');
+  const WebSocket = partnerRequire('ws');
+  let chatView;
+  const chat = await openChat(new WebSocket(`ws://127.0.0.1:${port}/api/chat/socket`, { origin: canonical, headers: { cookie } }), value => { chatView = value; }, () => {});
+  try {
+    const deadline = Date.now() + 5000;
+    while (!chatView && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(chatView); assert.equal(chatView.name, 'Mica'); assert.ok(chatView.sessionId);
+  } finally { chat.close(); }
+  const sharp = partnerRequire('sharp');
   const image = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#cc8844' } }).png().toBuffer();
   await writeFile(join(process.env.CFL_SMOKE_WORKSPACE, 'package 图片%20.png'), image);
   const imageResponse = await fetchOwned(`/api/chat/workspace-image?${new URLSearchParams({ path: 'package 图片%20.png' })}`, { headers: { cookie } });

@@ -96,7 +96,7 @@ export async function startDevelopment(directory: string, port: number) {
     app = createWebServer(partner, join(data, 'assets'));
     app.server.listen(port, '127.0.0.1'); await once(app.server, 'listening');
     const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
-    return { origin, async close() { await app!.close(); await rm(socketDirectory!, { recursive: true, force: true }); await release(); } };
+    return { origin, partner, async close() { await app!.close(); await rm(socketDirectory!, { recursive: true, force: true }); await release(); } };
   } catch (error) {
     // Keep the lock if shutdown itself fails: the fake server may still be live.
     if (app) await app.close(); else await partner?.close();

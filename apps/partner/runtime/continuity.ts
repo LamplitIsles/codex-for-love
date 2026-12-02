@@ -13,17 +13,7 @@ export interface CompactionLifecycleState {
 
 /** Official telemetry may be temporarily unknown; zero is a real observation. */
 export type ContextObservation = { activeTokens: number | null; windowTokens: number | null };
-export type CompactBoundary = { id: string; anchorId: string | null; position: 'before' | 'after-user' | 'after'; time: number };
-export type CompactionPhase = 'pre_turn' | 'mid_turn';
-
-/** Build the smallest presentation anchor from the SDK compaction boundary. */
-export function createCompactBoundary(id: string, activeOperationId: string | null, completedOperationId: string | null,
-  phase: CompactionPhase, time: number): CompactBoundary {
-  return { id, anchorId: activeOperationId ?? completedOperationId,
-    position: activeOperationId ? (phase === 'mid_turn' ? 'after-user' : 'before') : 'after', time };
-}
-
-/** Combine durable presentation anchors with the current in-process lifecycle. */
-export function projectContinuity(compactions: readonly CompactBoundary[], latest?: CompactionLifecycleState) {
-  return { compactions: [...compactions], lifecycle: { lifecycles: latest ? [latest] : [], latest } };
+/** Project the current in-process compaction lifecycle. */
+export function projectContinuity(latest?: CompactionLifecycleState) {
+  return { lifecycle: { lifecycles: latest ? [latest] : [], latest } };
 }

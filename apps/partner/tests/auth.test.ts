@@ -38,7 +38,7 @@ test('independent service credentials do not authorize human requests', async ()
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
   try {
-    assert.equal((await fetch(base + '/api/session')).status, 401);
+    assert.equal((await fetch(base + '/api/chat/workspace-image?path=x')).status, 401);
     for (const path of ['/api/bark/settings','/api/background-settings','/api/background-settings/landscape','/api/backgrounds/landscape']) for (const method of ['GET', 'POST']) {
       const response = await fetch(base + path, {method, headers:{origin, authorization:'Bearer post-secret'}, ...(method === 'POST' ? {body:JSON.stringify({region:'beijing',apiKey:'secret'})} : {})});
       assert.equal(response.status,401);
@@ -54,7 +54,7 @@ test('independent service credentials do not authorize human requests', async ()
     assert.equal((await fetch(base + '/api/keet/events', { method: 'POST', headers: { authorization: 'Bearer keet-secret', 'content-type': 'application/json' }, body: '{}' })).status, 422);
     assert.equal((await fetch(base + '/api/post/events', { method: 'POST', headers: { authorization: 'Bearer keet-secret', 'content-type': 'application/json' }, body: '{}' })).status, 401);
     assert.equal((await fetch(base + '/api/post/events', { method: 'POST', headers: { authorization: 'Bearer post-secret', 'content-type': 'application/json' }, body: '{}' })).status, 202);
-    assert.equal((await fetch(base + '/api/session', { headers: { authorization: 'Bearer keet-secret', 'x-forwarded-for': '127.0.0.1' } })).status, 401);
+    assert.equal((await fetch(base + '/api/chat/workspace-image?path=x', { headers: { authorization: 'Bearer keet-secret', 'x-forwarded-for': '127.0.0.1' } })).status, 401);
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -110,7 +110,7 @@ test('audio HTTP ranges preserve bytes, no-store and authorization', async () =>
   } finally { releaseRead?.(); await app.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('successful recovery closes existing authenticated chat and event connections', async () => {
+test('successful recovery closes existing authenticated chat connections', async () => {
   const { fixture } = await import('./fixture.ts');
   const f = await fixture();
   const partner = await f.createPartner(), auth = new AuthStore(f.directory, origin);
@@ -124,12 +124,11 @@ test('successful recovery closes existing authenticated chat and event connectio
       const ws = new WebSocket(base.replace('http', 'ws') + path, { origin, headers: { cookie } });
       sockets.push(ws); ws.on('error', () => {}); await once(ws, 'open');
     }
-    const events = await fetch(base + '/api/events', { headers: { cookie } });
-    assert.equal(events.status, 200); const reader = events.body!.getReader(); await reader.read();
+    assert.equal((await fetch(base + '/api/session', { headers: { cookie } })).status, 404);
+    assert.equal((await fetch(base + '/api/events', { headers: { cookie } })).status, 404);
     const closed = sockets.map(ws => once(ws, 'close'));
     await enroll(base, auth);
     await Promise.all(closed);
-    assert.equal((await reader.read()).done, true);
     assert.equal((await fetch(base + '/api/auth/status', { headers: { cookie } }).then(r => r.json()) as { state: string }).state, 'signed_out');
   } finally {
     for (const ws of sockets) ws.terminate();

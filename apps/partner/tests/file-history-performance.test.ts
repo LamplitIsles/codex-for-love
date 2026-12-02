@@ -1,12 +1,12 @@
-import { olderMessages, startMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { readTestFile, stageTestFiles } from './file-fixture.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
-test('history checks only returned files, repeating integrity checks after changes and across clients', async () => {
+test('live window bounds file checks and changed files fail subsequent reads', async () => {
   // Count actual reads in this test process; the fake app-server is a separate process.
   const originalOpen = fs.open;
   let reads = 0, bytes = 0;
@@ -29,7 +29,7 @@ test('history checks only returned files, repeating integrity checks after chang
   const f = await fixture(); await f.holdProvider(true); const partner = await f.createPartner();
   try {
     const backend = createCodexChatBackend(partner), sessionId = (await backend.read()).sessionId;
-    const owner = { ownerId: 'owner', sessionId }, payloads: Array<{ id: string; bytes: Buffer; path: string }> = [];
+    const owner = { ownerId: 'owner', sessionId }, payloads: Array<{ id: string; attachmentId: string; bytes: Buffer; path: string }> = [];
     for (let index = 0; index < 35; index++) {
       const operationId = crypto.randomUUID(), data = Buffer.alloc(64_000, index);
       const root = join(f.workspace, '.lamplit', 'attachments', '.file-operations');
@@ -38,7 +38,7 @@ test('history checks only returned files, repeating integrity checks after chang
       await backend.submit({ operationId, text: `message ${index}`, files: uploaded.files.map(file => file.ref) }).catch(() => {});
       await eventually(async () => (await backend.lookup(operationId))?.state === 'submitted');
       const directory = join(root, (await fs.readdir(root)).find(name => !before.has(name))!);
-      payloads.push({ id: operationId, bytes: data, path: join(directory, (await fs.readdir(directory)).find(name => name.startsWith('p0-'))!) });
+      payloads.push({ id: operationId, attachmentId: uploaded.files[0]!.ref.attachmentId, bytes: data, path: join(directory, (await fs.readdir(directory)).find(name => name.startsWith('p0-'))!) });
     }
     await eventually(async () => (await f.requests()).filter(request => request.method === 'turn/start' || request.method === 'turn/steer').length >= 35, 30000);
     const reset = () => { reads = 0; bytes = 0; };
@@ -47,45 +47,31 @@ test('history checks only returned files, repeating integrity checks after chang
     assert.equal(reads, 30); assert.equal(bytes, 30 * 64_000);
     reset(); const refreshed = await backend.read();
     assert.deepEqual(refreshed.messages, view.messages); assert.equal(reads, 30); assert.equal(bytes, 30 * 64_000);
-    reset(); const history = await startMessages(backend);
-    assert.equal(history.messages.length, 0); assert.equal(reads, 0); assert.equal(bytes, 0);
     reset(); await Promise.all([backend.read(), backend.read()]);
     assert.equal(reads, 60); assert.equal(bytes, 60 * 64_000);
-    // Finalize the actual native turn, then read only the rows before the live
-    // window. The same turn owns all files, but only this page needs bytes.
+    // Finalized history is synchronized automatically through the native feed.
     await f.holdProvider(false);
     await eventually(async () => !(await partner.snapshot()).typing);
-    await eventually(async () => (await startMessages(backend)).messages.length >= 36);
-    const finalized = await backend.read(); assert.ok(finalized.before);
-    const { Store } = await import('../runtime/store.ts');
-    const originalBoundaries = Store.prototype.compactBoundaries;
-    let boundaryReads = 0;
-    Store.prototype.compactBoundaries = async function () { boundaryReads++; return originalBoundaries.call(this); };
-    try {
-      reset(); const older = await olderMessages(backend, finalized.before);
-      assert.equal(older.messages.length, 6);
-      assert.equal(reads, 6); assert.equal(bytes, 6 * 64_000);
-      assert.equal(boundaryReads, 0, 'history projection does not scan all compaction boundaries');
-    } finally { Store.prototype.compactBoundaries = originalBoundaries; }
+    const reader = await nativeSyncReader(partner);
+    try { await eventually(async () => payloads.every(item => reader.rows().some(row => row.messageId === item.id)), 30_000); }
+    finally { await reader.close(); }
     // Same-size modification, removal and symlink substitution must be visible
     // on the next refresh; no previous successful check can authorize a file.
     const changed = payloads[34]!, missing = payloads[33]!, linked = payloads[32]!;
     await fs.writeFile(changed.path, Buffer.alloc(64_000, 99));
     await fs.unlink(missing.path);
     await fs.unlink(linked.path); await fs.symlink(changed.path, linked.path);
-    reset(); const after = await backend.read();
-    for (const item of [changed, missing, linked]) assert.equal(after.messages.find(message => message.operationId === item.id)?.files?.[0]?.availability, 'missing');
-    assert.equal(reads, 27); assert.equal(bytes, 27 * 64_000);
-    assert.equal(await readTestFile(partner, uploadedId(after, changed.id), owner), null);
+    reset();
+    for (const item of [changed, missing, linked]) assert.equal((await partner.sharedFileRef(item.attachmentId))?.availability, 'missing');
+    // The changed same-size file is read to reject its digest; the missing
+    // file and symlink fail before a content read.
+    assert.equal(reads, 1); assert.equal(bytes, 64_000);
+    assert.equal(await readTestFile(partner, changed.attachmentId, owner), null);
   } finally {
     await partner.close(); await f.close();
     fs.open = originalOpen; syncBuiltinESMExports();
   }
 });
-
-function uploadedId(view: Awaited<ReturnType<ReturnType<typeof import('../runtime/chat.ts').createCodexChatBackend>['read']>>, operationId: string) {
-  return view.messages.find(message => message.operationId === operationId)!.files![0]!.attachmentId;
-}
 
 test('a page validates multiple messages in order with at most six concurrent file reads', async () => {
   const originalOpen = fs.open;

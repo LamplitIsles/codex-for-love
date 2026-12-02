@@ -23,6 +23,7 @@ test('shared chat events materialize identity, source, media and recent order', 
     store.commit(chatSource({ ...base, orderKey: '04', messageId: 'reminder', role: 'user', text: 'check in', render: { source: { kind: 'reminder', reminderId: 'r', occurrenceId: 'occ' } } }));
     const rows = store.query({ query: 'SELECT * FROM chat_rows ORDER BY orderKey, segmentIndex', bindValues: [] }) as Array<Record<string, string>>;
     assert.equal(rows.length, 5); assert.equal(rows[0]!.operationId, 'op');
+    assert.deepEqual(rows.map(row => row.eventSeq), ['e1', 'e2', 'e3', 'e4', 'e5']);
     assert.deepEqual(rows.slice(1, 3).map(row => JSON.parse(row.id!)), [['fixture', 'reply', 0], ['fixture', 'reply', 1]]);
     assert.deepEqual(JSON.parse(rows[1]!.renderJson!).files, [file]); assert.deepEqual(JSON.parse(rows[2]!.renderJson!), {});
     assert.equal(rows[3]!.text, ''); assert.deepEqual(JSON.parse(rows[3]!.renderJson!).files, [file]);
@@ -63,6 +64,7 @@ test('recent preview reads a bounded suffix from the current ready materializati
     const recent = await readChatSyncRecent(async () => scope);
     assert.equal(recent?.storeId, chatSyncStoreId('s', 'g')); assert.equal(recent?.rows.length, 30);
     assert.equal(recent?.rows[0]?.messageId, 'm5'); assert.equal(recent?.rows.at(-1)?.messageId, 'm34'); assert.equal(recent?.truncated, true);
+    assert.equal(Object.hasOwn(recent!.rows[0]!, 'eventSeq'), false);
     assert.equal(await readChatSyncRecent(async () => ({ ...scope, recentReady: false })), undefined);
     let calls = 0;
     assert.equal(await readChatSyncRecent(async () => ++calls === 1 ? scope : { ...scope, generation: 'changed' }), undefined);

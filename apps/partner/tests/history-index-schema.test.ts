@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,69 +7,89 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Store } from '../runtime/store.ts';
 
-test('the history index is additive, session scoped, and durable', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'cfl-history-index-'));
+test('one session writer allows another process to read only committed rows', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cfl-store-owner-'));
+  const path = join(directory, 'session.sqlite');
+  const store = new Store(path);
+  try {
+    const reader = `
+      import assert from 'node:assert/strict';
+      import { DatabaseSync } from 'node:sqlite';
+      import { Store } from ${JSON.stringify(new URL('../runtime/store.ts', import.meta.url).href)};
+      const path = process.argv[1];
+      assert.throws(() => new Store(path), /Another session store writer is active/);
+      const db = new DatabaseSync(path, { readOnly: true, timeout: 100 });
+      try { console.log(JSON.stringify(db.prepare('SELECT id FROM message_meta ORDER BY sequence').all().map(row => row.id))); }
+      finally { db.close(); }
+    `;
+    const read = () => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', reader, path], { encoding: 'utf8', timeout: 5000 }));
+    await store.ensureMessage('committed', 1, 'synthetic');
+    await store.admit('next', 'synthetic', [], undefined, undefined, () => {
+      assert.deepEqual(read(), ['committed']);
+    });
+    assert.deepEqual(read(), ['committed', 'next']);
+    await store.close();
+    const reopened = new Store(path);
+    try { assert.deepEqual((await reopened.allMessages()).map(row => row.id), ['committed', 'next']); }
+    finally { await reopened.close(); }
+  } finally { await store.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('native sync reuses a pre-upgrade session generation and leaves the retired index untouched', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cfl-history-index-upgrade-'));
   const path = join(directory, 'session.sqlite');
   const prefix = Buffer.alloc(32, 1);
   try {
     const original = new DatabaseSync(path);
     try {
       original.exec(`
-        CREATE TABLE message_meta (
-          sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-          id TEXT NOT NULL UNIQUE,
-          created INTEGER NOT NULL,
-          fingerprint TEXT
+        CREATE TABLE chat_history_generations (
+          session_id TEXT NOT NULL PRIMARY KEY CHECK(length(session_id) > 0),
+          history_id TEXT NOT NULL CHECK(length(history_id) > 0)
         );
-        INSERT INTO message_meta(id,created) VALUES ('original-input',1);
+        CREATE TABLE chat_history_entries (
+          session_id TEXT NOT NULL REFERENCES chat_history_generations(session_id) ON DELETE CASCADE,
+          ordinal INTEGER NOT NULL CHECK(typeof(ordinal) = 'integer' AND ordinal BETWEEN 1 AND 9007199254740991),
+          message_id TEXT NOT NULL CHECK(length(message_id) > 0),
+          turn_id TEXT,
+          prefix_hash BLOB NOT NULL CHECK(typeof(prefix_hash) = 'blob' AND length(prefix_hash) = 32),
+          PRIMARY KEY(session_id,ordinal),
+          UNIQUE(session_id,message_id)
+        );
+        CREATE INDEX chat_history_entries_turn ON chat_history_entries(session_id,turn_id,ordinal) WHERE turn_id IS NOT NULL;
+        INSERT INTO chat_history_generations(session_id,history_id) VALUES ('session','history'), ('other-session','other-history');
       `);
+      const insert = original.prepare('INSERT INTO chat_history_entries(session_id,ordinal,message_id,turn_id,prefix_hash) VALUES(?,?,?,?,?)');
+      insert.run('session', 1, 'original-input', 'turn', prefix);
+      insert.run('other-session', 1, 'other-input', 'turn', prefix);
     } finally { original.close(); }
 
     const store = new Store(path);
+    let next: string;
     try {
-      assert.deepEqual((await store.allMessages()).map(({ id }) => id), ['original-input']);
+      assert.equal(await store.chatSyncGeneration('session'), 'history');
+      assert.equal(await store.chatSyncGeneration('other-session'), 'other-history');
+      const progress = await store.nativeChatSyncProgress('session', 'history');
+      assert.deepEqual(progress, { older: null, newer: null, search: null, upstream: null });
+      await store.advanceNativeChatSync('session', 'history', progress, { upstream: 'empty' });
+      next = await store.replaceChatSyncGeneration('session', 'history', () => {});
+      assert.notEqual(next, 'history');
     } finally { await store.close(); }
 
-    let db = new DatabaseSync(path);
-    try {
-      const generation = db.prepare('INSERT INTO chat_history_generations(session_id,history_id) VALUES(?,?)');
-      const entry = db.prepare('INSERT INTO chat_history_entries(session_id,ordinal,message_id,turn_id,prefix_hash) VALUES(?,?,?,?,?)');
-      generation.run('session', 'history');
-      generation.run('other-session', 'other-history');
-      entry.run('session', 1, 'input', 'turn', prefix);
-      entry.run('session', 2, 'answer', 'turn', prefix);
-      entry.run('session', 3, 'outside-turn', null, prefix);
-      entry.run('other-session', 1, 'input', 'turn', prefix);
-      assert.throws(() => entry.run('session', 1, 'different', null, prefix), /UNIQUE/u);
-      assert.throws(() => entry.run('session', 4, 'answer', null, prefix), /UNIQUE/u);
-      assert.throws(() => entry.run('session', 4.5, 'invalid-ordinal', null, prefix), /CHECK/u);
-      assert.throws(() => entry.run('session', 4, 'invalid-prefix', null, Buffer.alloc(31)), /CHECK/u);
-      assert.throws(() => entry.run('unknown-session', 1, 'orphan', null, prefix), /FOREIGN KEY/u);
-    } finally { db.close(); }
-
     const reopened = new Store(path);
-    await reopened.close();
-    db = new DatabaseSync(path);
     try {
-      const entries = db.prepare('SELECT message_id,ordinal,prefix_hash FROM chat_history_entries WHERE session_id=? AND turn_id=? ORDER BY ordinal');
-      assert.deepEqual(entries.all('session', 'turn').map(row => ({ ...row })), [
-        { message_id: 'input', ordinal: 1, prefix_hash: new Uint8Array(prefix) },
-        { message_id: 'answer', ordinal: 2, prefix_hash: new Uint8Array(prefix) },
+      assert.equal(await reopened.chatSyncGeneration('session'), next);
+      assert.equal(await reopened.chatSyncGeneration('other-session'), 'other-history');
+      assert.equal((await reopened.nativeChatSyncProgress('session', next)).upstream, null);
+    } finally { await reopened.close(); }
+
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const rows = db.prepare('SELECT * FROM chat_history_entries ORDER BY session_id').all().map(row => ({ ...row }));
+      assert.deepEqual(rows, [
+        { session_id: 'other-session', ordinal: 1, message_id: 'other-input', turn_id: 'turn', prefix_hash: new Uint8Array(prefix) },
+        { session_id: 'session', ordinal: 1, message_id: 'original-input', turn_id: 'turn', prefix_hash: new Uint8Array(prefix) },
       ]);
-
-      const deleteGeneration = db.prepare('DELETE FROM chat_history_generations WHERE session_id=?');
-      db.exec('BEGIN IMMEDIATE');
-      deleteGeneration.run('session');
-      assert.deepEqual(entries.all('session', 'turn'), []);
-      db.exec('ROLLBACK');
-      assert.equal(entries.all('session', 'turn').length, 2);
-
-      db.exec('BEGIN IMMEDIATE');
-      deleteGeneration.run('session');
-      db.prepare('INSERT INTO chat_history_generations(session_id,history_id) VALUES(?,?)').run('session', 'new-history');
-      db.exec('COMMIT');
-      assert.equal(db.prepare('SELECT count(*) AS count FROM chat_history_entries WHERE session_id=?').get('session')?.count, 0);
-      assert.equal(entries.all('other-session', 'turn').length, 1);
     } finally { db.close(); }
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

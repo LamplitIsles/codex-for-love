@@ -24,7 +24,6 @@ CFL 以 Codex 作为运行核心，在它周围补上陪伴真正需要的生活
 | 电脑与手机 | 在电脑或手机浏览器中使用，也可通过支持的浏览器安装到主屏幕或桌面 |
 | 浏览器通知 | 主动开启后，已打开但处于后台的 Companion 页面会在 Partner 成功完成回复时提醒；通知只含名字和通用的新消息提示 |
 | 本地工作区 | 关系状态、记忆、附件和生成的语音都留在自己控制的机器上 |
-| 对话迁移 | 可以把已经完成压缩的 DeepSeek Harness 对话迁入 Codex 原生历史，不复制凭据和工具日志 |
 
 Codex 负责模型与执行，CFL 负责陪伴体验。
 
@@ -187,7 +186,6 @@ pnpm --filter @lamplitisles/partner start -- /path/to/partner.toml
 - [架构决策：Codex app-server](docs/adr/0001-codex-app-server.md)
 - [压缩边界](docs/adr/0002-preserve-text-history-with-native-compaction-boundaries.md)
 - [关系日志与陪伴工具](docs/adr/0003-workspace-companion-tools-and-relationship-journal.md)
-- [DeepSeek Harness 对话迁移](docs/dsh-session-migration.md)
 - [导入源码与许可证](docs/IMPORTS.md)
 
 ## 许可证

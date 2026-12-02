@@ -31,6 +31,12 @@ test('projection delegates bounded copies, preserving independent item order and
   assert.notEqual(result[0]!.ui, ui);
 });
 
+test('different native items may contain the same UI surface identity', () => {
+  assert.deepEqual(uiDispatchesFromTurn({ items: [item('a'), item('b')] }, bound), [
+    { itemId: 'a', ui }, { itemId: 'b', ui },
+  ]);
+});
+
 test('oversized successful result preserves only an invalid placeholder', () => {
   const huge = item('huge', { result: { content: [{ type: 'text', text: 'PRIVATE'.repeat(20000) }] } });
   assert.deepEqual(uiDispatchesFromTurn({ items: [huge] }, bound), [{ itemId: 'huge', ui: {} }]);

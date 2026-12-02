@@ -1,4 +1,3 @@
-import { olderMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -15,6 +14,7 @@ import { createWebServer } from './web-server.ts';
 import { Store } from '../runtime/store.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { fixture, eventually } from './fixture.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 test('native Keet ingress retains display source, private context, images and receipts through shared reconnect/restart/history', async () => {
   const f = await fixture();
@@ -28,6 +28,7 @@ test('native Keet ingress retains display source, private context, images and re
   f.config.keet = { endpoint: `http://127.0.0.1:${(kfa.address() as { port: number }).port}` };
   f.credentials.keet = 'owned-fake-kfa-key';
   let partner = await f.createPartner();
+  let reader = await nativeSyncReader(partner);
   let app = createWebServer(partner, join(f.directory, 'assets'));
   let origin = '';
   async function listen() {
@@ -46,6 +47,8 @@ test('native Keet ingress retains display source, private context, images and re
     senderLabel: 'Alice', text, addressing: { mentionsIdentity: trigger && channel === 'group' },
   });
   const visible = new Map<string, ChatMessage>();
+  const synced = () => reader.rows().map(row => ({ id: row.messageId, role: row.role, text: row.text,
+    operationId: row.operationId, turnId: row.turnId, createdAt: row.createdAt, ...JSON.parse(row.renderJson) }) as ChatMessage);
   try {
     assert.equal((await post(event(1, 'native-only context sentinel', 'group', false))).status, 202);
     const group = { ...event(2, 'original **group** text', 'group'), senderLabel: '<img src=x onerror="unsafe()">',
@@ -55,8 +58,8 @@ test('native Keet ingress retains display source, private context, images and re
     for (const entry of [group, dm]) {
       assert.equal((await post(entry)).status, 202);
       const id = `keet:webhook:${entry.eventId}`;
-      await eventually(async () => view?.messages.some(m => m.id === id && m.turnId !== null) === true);
-      const m = view!.messages.find(m => m.id === id)!;
+      await eventually(async () => synced().some(m => m.id === id && m.turnId !== null));
+      const m = synced().find(m => m.id === id)!;
       assert.equal(m.text, entry.text + (entry.destination.kind === 'dm'
         ? '\n[Keet images: 1 attached; 0 unavailable.]'
         : '\n[Keet images: 1 present; 1 unavailable. Image bytes are not included in Group context.]'));
@@ -76,12 +79,12 @@ test('native Keet ingress retains display source, private context, images and re
     assert.doesNotMatch(JSON.stringify(view), /native-only context sentinel|owned-fake-kfa-key|reactionContext|localTime|deviceId/);
     await assert.rejects(client.submit({ operationId: randomUUID(), text: 'forged', source: { kind: 'keet', channel: 'dm', senderLabel: 'Forge', destination: 'Peer' } } as never));
     const webId = randomUUID(); await client.submit({ operationId: webId, text: 'ordinary web' }).catch(() => {});
-    await eventually(async () => view?.messages.some(m => m.id === webId && m.turnId !== null) === true);
-    assert.equal(view!.messages.find(m => m.id === webId)!.source, undefined);
+    await eventually(async () => synced().some(m => m.id === webId && m.turnId !== null));
+    assert.equal(synced().find(m => m.id === webId)!.source, undefined);
     client.close(); view = undefined; client = await connect();
-    await eventually(async () => [...visible.keys()].every(id => view?.messages.some(m => m.id === id)));
-    for (const [id, before] of visible) assert.deepEqual(view!.messages.find(m => m.id === id), before);
-    client.close(); await app.close(); await partner.close();
+    await eventually(async () => !!view); assert.equal(view!.before, null);
+    for (const [id, before] of visible) assert.deepEqual(synced().find(m => m.id === id), before);
+    client.close(); await reader.close(); await app.close(); await partner.close();
     // Seed later test-owned native history; Keet records came through real ingress.
     const ids = Array.from({ length: 51 }, () => randomUUID());
     const store = new Store(partnerPaths(f.workspace).database);
@@ -93,19 +96,17 @@ test('native Keet ingress retains display source, private context, images and re
       { type: 'userMessage', id: `item-${id}`, clientId: id, content: [{ type: 'text', text: `later ${index}` }] },
     ] })));
     await writeFile(statePath, JSON.stringify(state));
-    partner = await f.createPartner(); app = createWebServer(partner, join(f.directory, 'assets')); await listen();
-    client = await connect(); await eventually(async () => !!view?.before);
-    assert(!view!.messages.some(m => m.source?.kind === 'keet'));
-    let cursor = view!.before;
-    const historical: ChatMessage[] = [];
-    while (cursor) { const page = await olderMessages(client, cursor); historical.push(...page.messages); cursor = page.before; }
-    for (const [id, before] of visible) assert.deepEqual(historical.find(m => m.id === id), before);
+    partner = await f.createPartner(); reader = await nativeSyncReader(partner); app = createWebServer(partner, join(f.directory, 'assets')); await listen();
+    view = undefined; client = await connect();
+    await eventually(async () => !!view && [...visible.keys()].every(id => synced().some(m => m.id === id)));
+    assert.equal(view!.before, null);
+    for (const [id, before] of visible) assert.deepEqual(synced().find(m => m.id === id), before);
     assert.deepEqual(Buffer.from(await (await media()).arrayBuffer()), bytes);
     assert.equal((await post(dm)).status, 202);
     assert.equal(imageRequests.length, 1);
     assert.equal((await f.requests()).filter(r => r.method === 'turn/start').length, starts.length + 1);
   } finally {
-    client.close(); await app.close(); await f.close();
+    client.close(); await reader.close(); await app.close(); await f.close();
     kfa.closeAllConnections(); await new Promise<void>(done => kfa.close(() => done()));
   }
 });

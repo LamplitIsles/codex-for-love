@@ -23,7 +23,7 @@ export async function conversationSearchHost(browser: string, evidence: string) 
       for (const name of ['archive', 'import']) await writeFile(join(sources, name + '.jsonl'), await readFile(join(f.config.codex.home!, 'sessions', name + '.jsonl')));
       for (const name of ['native-search-identity.json','ingest.json']) await writeFile(join(sources,name),await readFile(join(f.directory,name)));
     }
-    partner = await f.createPartner(); unsubscribe = partner.subscribe(() => { for (const listener of listeners) listener(); });
+    partner = await f.createPartner(); unsubscribe = partner.subscribeChat(() => { for (const listener of listeners) listener(); });
     for (const listener of listeners) listener();
   }
   await reset();

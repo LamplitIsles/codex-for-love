@@ -1,4 +1,3 @@
-import { startMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import { test } from 'node:test';
@@ -28,6 +27,7 @@ import { makeAdapter } from '@livestore/adapter-node';
 import { chatSchema } from '../runtime/chat-events.ts';
 import { createChatPublisher } from '../runtime/chat-sync-publisher.ts';
 import type { Partner } from '../runtime/partner.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 const starts = async (f: Awaited<ReturnType<typeof fixture>>) => (await f.requests()).filter(r => r.method === 'turn/start').map(r => r.params as { threadId: string; clientUserMessageId: string; input: Array<{ type: string; text?: string; path?: string }>; additionalContext: Record<string,{ kind: string; value: string }> });
 const accounts = (platforms: string[]) => ({ items: platforms.map(platform => ({ ...examples.tools.list_accounts.result.items[0], account_id: `${platform}-main`, platform })) });
@@ -516,7 +516,7 @@ test('accepted group and direct work deliver genuine bounded names and type to n
 
 test('accepted Post input prioritizes genuine names with bounded escaped ID fallback and stable source identity', async () => {
   const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
-  const events = [], rendered = [];
+  const events: Array<ReturnType<typeof event>> = [], rendered: string[] = [];
   try {
     let partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
     for (const [index, type] of (['group', 'direct', 'group', 'direct'] as const).entries()) {
@@ -557,8 +557,16 @@ test('accepted Post input prioritizes genuine names with bounded escaped ID fall
     await h.close(); h = undefined;
     partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
     for (const e of events) assert.equal((await h.send(e)).status, 202);
-    const restartedView = await partner.snapshot();
-    for (const text of rendered) assert(restartedView.messages.some(m => m.input === text), 'restart preserves exact accepted source text/body');
+    const reader = await nativeSyncReader(partner);
+    try { await eventually(async () => events.every(event => reader.rows().some(row => row.messageId === postInputId(post.endpoint, event)))); }
+    finally { await reader.close(); }
+    for (const [index, event] of events.entries()) {
+      const source = postInputId(post.endpoint, event), segment = await partner.historyStore.inputSegment(source);
+      assert.ok(segment);
+      const [item] = await partner.historyItems(segment.turn_id, [segment.item_id]);
+      const text = Array.isArray(item?.content) ? item.content.filter((part: { type?: string }) => part.type === 'text').map((part: { text?: string }) => part.text ?? '').join('') : '';
+      assert.equal(text.slice(segment.text_offset, segment.text_offset + segment.text_length), rendered[index], 'restart preserves exact accepted source text/body');
+    }
     assert.equal((await starts(f)).length, 4, 'restart duplicate does not rewrite or repeat accepted native input');
     assert.equal(post.requests.filter(r => r.tool === 'list_conversations').length, 4);
     assert.equal(post.requests.filter(r => r.tool === 'send_message').length, 0);
@@ -684,13 +692,14 @@ test('Post diagnostics expose only finite receiver, admission, native and send c
 
 test('QQ and Matrix use one native thread, immutable provenance, generic images/text and durable dedupe after restart', async () => {
   const s = await setup(), { f,post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   const qq = event('qq'), matrix = event('matrix','matrix');
   try {
     post.conversationsByAccount = {
       'qq-main': examples.tools.get_conversation.result,
       'matrix-main': { ...examples.tools.get_conversation.result, account_id: 'matrix-main', name: 'Matrix group' },
     };
-    let partner = await f.createPartner(); h = await host(partner,f.directory,post.receiver);
+    let partner = await f.createPartner(); h = await host(partner,f.directory,post.receiver); reader = await nativeSyncReader(partner);
     await f.holdProvider(true);
     assert.equal((await h.send(qq)).status,202);
     await eventually(async () => (await starts(f)).length === 1);
@@ -713,12 +722,13 @@ test('QQ and Matrix use one native thread, immutable provenance, generic images/
       assert.equal(authored.conversation_name, index === 0 ? 'Example group' : 'Matrix group');
       assert.deepEqual(authored.content, e.message.content);
     }
-    const view = await createCodexChatBackend(partner).read();
-    assert(view.messages.some(m => m.source?.kind === 'post'));
-    assert(!view.messages.some(m => m.source?.kind === 'matrix'));
+    await eventually(async () => [qq, matrix].every(e => reader!.rows().some(row => row.messageId === postInputId(post.endpoint, e))));
+    const sources = reader.rows().map(row => (JSON.parse(row.renderJson) as { source?: { kind: string } }).source);
+    assert(sources.some(source => source?.kind === 'post'));
+    assert(!sources.some(source => source?.kind === 'matrix'));
     const before = post.requests.filter(r => r.path?.startsWith('/assets')).length;
     assert.equal(before,2);
-    await h.close(); h = undefined;
+    await reader.close(); reader = undefined; await h.close(); h = undefined;
     partner = await f.createPartner(); h = await host(partner,f.directory,post.receiver);
     assert.equal((await h.send(qq)).status,202);
     assert.equal((await h.send({ ...qq, message: { ...qq.message, sender: { native_id:'changed' } } })).status,409);
@@ -727,7 +737,7 @@ test('QQ and Matrix use one native thread, immutable provenance, generic images/
     assert.equal((await starts(f)).length,2);
     assert.equal(post.requests.filter(r => r.path?.startsWith('/assets')).length,before);
     assert.equal(post.requests.filter(r => r.tool === 'send_message').length,0);
-  } finally { await h?.close(); await s.close(); }
+  } finally { await reader?.close(); await h?.close(); await s.close(); }
 });
 
 test('receiver auth and semantic validation precede durable receipt; storage failure is retryable', async t => {
@@ -979,6 +989,7 @@ test('Post full-body deadline aborts a stalled response without caller cancellat
 
 test('historical Matrix provenance remains truthful in existing public history after restart', async () => {
   const f = await fixture(), id = 'historical-real-matrix-fixture';
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   const provenance = { sender_id:'@alice:test',sender_display_name:'Alice',room_id:'!room:test',body:'historical matrix text',timestamp:1790000000000 };
   try {
     let partner = await f.createPartner(); await partner.submit(id,provenance.body);
@@ -987,11 +998,13 @@ test('historical Matrix provenance remains truthful in existing public history a
     const db = new DatabaseSync(partnerPaths(f.workspace).database);
     db.prepare('INSERT INTO matrix_sources(message_id,context) VALUES(?,?)').run(id,JSON.stringify({ provenance,trigger:'mention' })); db.close();
     partner = await f.createPartner();
-    const view = await createCodexChatBackend(partner).read(), historical = view.messages.find(m => m.id === id)!;
-    assert(historical); assert.equal(historical.text,provenance.body); assert.equal(historical.createdAt,provenance.timestamp);
-    assert.deepEqual(historical.source,{ kind:'matrix',senderId:provenance.sender_id,senderDisplayName:provenance.sender_display_name,roomId:provenance.room_id });
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => reader!.rows().some(row => row.messageId === id));
+    const row = reader.rows().find(value => value.messageId === id)!;
+    assert.equal(row.text,provenance.body); assert.equal(row.createdAt,provenance.timestamp);
+    assert.deepEqual((JSON.parse(row.renderJson) as { source: unknown }).source,{ kind:'matrix',senderId:provenance.sender_id,senderDisplayName:provenance.sender_display_name,roomId:provenance.room_id });
     assert.equal((await starts(f)).length,1,'history is read without reingestion');
-  } finally { await f.close(); }
+  } finally { await reader?.close(); await f.close(); }
 });
 
 test('a failed Post head blocks later Post inputs until restart reconciliation', async t => {
@@ -1035,6 +1048,7 @@ test('a failed Post head blocks later Post inputs until restart reconciliation',
 
 test('Post native images retain content order with reversed metadata and checkpoint restart', async t => {
   const s = await setup(), {f,post} = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   f.appServer.env.FAKE_REJECT_START_INVALID = 'true';
   const a = post.bytes, b = await sharp({ create:{ width:1,height:1,channels:3,background:'#1f8c45' } }).png().toBuffer();
   post.assetBytes.set('ast_a',a); post.assetBytes.set('ast_b',b);
@@ -1058,17 +1072,20 @@ test('Post native images retain content order with reversed metadata and checkpo
     const after = await order((await starts(f))[1]!);
     t.diagnostic(JSON.stringify({ content:['A','B'],metadata:['B','A'],beforeRestartImages:before,afterRestartImages:after,downloads }));
     assert.deepEqual(before,['A','B']); assert.deepEqual(after,['A','B']);
-    let displayed = (await createCodexChatBackend(partner).read()).messages.find(m => m.id === postInputId(post.endpoint,e))!;
-    assert.equal(displayed.images!.length,2); assert(displayed.text.includes('[file "ast_b": attached]'));
-    assert(!displayed.text.includes('[image '), 'each exact available attachment replaces only its image marker');
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => reader!.rows().some(row => row.messageId === postInputId(post.endpoint,e)));
+    const row = reader.rows().find(value => value.messageId === postInputId(post.endpoint,e))!;
+    const images = (JSON.parse(row.renderJson) as { images: Array<{ attachmentId: string }> }).images;
+    assert.equal(images.length,2); assert(row.text.includes('[file "ast_b": attached]'));
+    assert(!row.text.includes('[image '), 'each exact durable attachment replaces only its image marker');
     const lost = (await starts(f))[1]!.input.filter(p => p.type === 'localImage')[0]!.path!;
     assert(lost.startsWith(f.directory + '/')); await unlink(lost);
-    displayed = (await createCodexChatBackend(partner).read()).messages.find(m => m.id === postInputId(post.endpoint,e))!;
-    assert(displayed.text.includes('[image "ast_a": attached]'));
-    assert(!displayed.text.includes('[image "ast_b"'), 'remaining available B cannot hide missing A after reversed-metadata restart');
+    assert.equal((await partner.sharedImageRef(images[0]!.attachmentId))?.availability, 'missing');
+    assert.equal((await partner.sharedImageRef(images[1]!.attachmentId))?.availability, 'available');
+    assert.equal(reader.rows().find(value => value.messageId === row.messageId)?.text, row.text);
 
     assert.deepEqual(post.requests.filter(r => r.path?.startsWith('/assets')).map(r => r.path),['/assets/ast_a','/assets/ast_b'],'checkpoint restart does not refetch either image');
-  } finally { await h?.close(); await s.close(); }
+  } finally { await reader?.close(); await h?.close(); await s.close(); }
 });
 
 
@@ -1109,6 +1126,7 @@ test('canonical send selector accepts names and rejects mixed targets through au
 test('Post Keet discovery, durable wake and strict chat projection coexist with QQ and Matrix', async () => {
   const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
   let chat: Awaited<ReturnType<typeof openChat>> | undefined, socket: WebSocket | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   const group = structuredClone(examples.keet_event) as ReturnType<typeof event>;
   group.message.conversation.name = ' Group\nName ';
   group.message.sender.name = ' Sender\u2028Name ';
@@ -1123,16 +1141,15 @@ test('Post Keet discovery, durable wake and strict chat projection coexist with 
     post.conversationsByAccount = { 'keet-main': { ...examples.tools.get_conversation.result,
       account_id: 'keet-main', conversation_id: group.message.conversation.id,
       native_id: group.message.conversation.native_id, name: 'Current Keet group' } };
-    let partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
-    for (const invalid of [
-      { ...group, agent_id: 'other-agent' },
-      { ...group, message: { ...group.message, account_id: 'unbound-keet' } },
-      { ...group, message: { ...group.message, account_id: 'qq-main' } },
-    ]) assert.equal((await h.send(invalid)).status, 422);
+    let partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver); reader = await nativeSyncReader(partner);
+    await eventually(async () => (await h!.send({ ...group, message: { ...group.message, account_id: 'qq-main' } })).status === 422);
+    assert.equal((await h.send({ ...group, agent_id: 'other-agent' })).status, 422);
+    await eventually(async () => (await h!.send({ ...group, message: { ...group.message, account_id: 'unbound-keet' } })).status === 422);
     for (const [index, e] of all.entries()) {
       const id = postInputId(post.endpoint, e);
       assert.equal((await h.send(e)).status, 202);
-      await eventually(async () => (await partner.snapshot()).results.some(result => result.status === 'completed' && result.sourceIds.includes(id)));
+      await eventually(async () => (await f.nativeState()).turns.some((turn: { status: string; items: Array<{ clientId?: string }> }) =>
+        turn.status === 'completed' && turn.items.some(item => item.clientId === id)));
       assert.equal((await starts(f)).length, index + 1);
     }
     const calls = await starts(f);
@@ -1146,11 +1163,11 @@ test('Post Keet discovery, durable wake and strict chat projection coexist with 
     assert.equal(authored.conversation_name, 'Current Keet group');
     assert.deepEqual(authored.content, group.message.content);
     assert.equal(calls[0]!.input.filter(part => part.type === 'localImage').length, 1);
-    const view = await createCodexChatBackend(partner).read();
+    await eventually(async () => all.every(e => reader!.rows().some(row => row.messageId === postInputId(post.endpoint, e))));
     const source = (e: ReturnType<typeof event>) => {
-      const message = view.messages.find(m => m.id === postInputId(post.endpoint, e));
-      assert.ok(message, `missing shared chat message for ${e.message.platform}`);
-      return message;
+      const row = reader!.rows().find(value => value.messageId === postInputId(post.endpoint, e));
+      assert.ok(row, `missing shared chat message for ${e.message.platform}`);
+      return { id: row.messageId, text: row.text, createdAt: row.createdAt, ...JSON.parse(row.renderJson) } as ChatView['messages'][number];
     };
     assert.deepEqual(source(group).source, { kind: 'keet', channel: 'group', senderLabel: 'Sender Name', destination: 'Group Name' });
     assert.deepEqual(source(direct).source, { kind: 'keet', channel: 'dm', senderLabel: '未知发送者', destination: '未命名聊天' });
@@ -1160,24 +1177,26 @@ test('Post Keet discovery, durable wake and strict chat projection coexist with 
     let publicView: ChatView | undefined;
     socket = new WebSocket(h.origin.replace('http:', 'ws:') + '/api/chat/socket');
     chat = await openChat(socket, value => { publicView = value; }, () => {});
-    await eventually(async () => !!publicView?.messages.find(m => m.id === source(group).id));
-    assert.deepEqual(publicView!.messages.find(m => m.id === source(group).id), source(group));
-    assert.deepEqual((await startMessages(chat)).messages.find(m => m.id === source(direct).id), source(direct));
+    await eventually(async () => !!publicView);
+    assert.equal(publicView!.before, null);
     chat.close(); chat = undefined; socket = undefined;
     assert.equal((await h.send(group)).status, 202);
     assert.equal((await h.send({ ...group, delivery_id: 'duplicate-keet-delivery' })).status, 202);
     assert.equal((await h.send({ ...group, message: { ...group.message, sender: { native_id: 'changed' } } })).status, 409);
     assert.equal((await h.send({ ...group, delivery_id: 'conflicting-native', message: { ...group.message, id: 'conflicting-message' } })).status, 409);
+    const originalGroup = source(group);
+    await reader.close(); reader = undefined;
     await h.close(); h = undefined;
     const db = new DatabaseSync(partnerPaths(f.workspace).database);
     const row = db.prepare('SELECT event FROM post_sources_v1 WHERE message_id=?').get(postInputId(post.endpoint, group)) as { event: string };
     assert.deepEqual(JSON.parse(row.event), group); db.close();
-    partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver); reader = await nativeSyncReader(partner);
     assert.equal((await h.send(group)).status, 202);
-    assert.deepEqual((await createCodexChatBackend(partner).read()).messages.find(m => m.id === source(group).id), source(group));
+    await eventually(async () => reader!.rows().some(row => row.messageId === originalGroup.id));
+    assert.deepEqual(source(group), originalGroup);
     assert.equal((await starts(f)).length, all.length);
     assert.equal(post.requests.filter(r => r.tool === 'send_message').length, 0);
-  } finally { chat?.close(); socket?.close(); await h?.close(); await s.close(); }
+  } finally { chat?.close(); socket?.close(); await reader?.close(); await h?.close(); await s.close(); }
 });
 
 test('retained Keet wake resumes after restart before native dispatch', async () => {
@@ -1204,19 +1223,21 @@ test('retained Keet wake resumes after restart before native dispatch', async ()
 test('retained Post provenance reaches source UI with original body media and time across restart', async () => {
   const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
   const events: Array<ReturnType<typeof event>> = [], expectedMessages: ChatView['messages'] = [];
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   let chat: Awaited<ReturnType<typeof openChat>> | undefined;
   let socket: WebSocket | undefined, publicView: ChatView | undefined;
+  const synced = () => reader!.rows().map(row => ({ id: row.messageId, role: row.role, text: row.text,
+    operationId: row.operationId, turnId: row.turnId, createdAt: row.createdAt, ...JSON.parse(row.renderJson) }) as ChatView['messages'][number]);
   async function connect() {
     publicView = undefined;
     socket = new WebSocket(h!.origin.replace('http:', 'ws:') + '/api/chat/socket');
     chat = await openChat(socket, view => { publicView = view; }, () => {});
-    await eventually(async () => publicView?.messages.filter(m => m.role === 'user').length === 4);
-    for (const message of expectedMessages) assert.deepEqual(publicView!.messages.find(m => m.id === message.id), message, 'public strict serialized view matches retained source');
-    const history = await startMessages(chat);
-    for (const message of expectedMessages) assert.deepEqual(history.messages.find(m => m.id === message.id), message);
+    await eventually(async () => !!publicView);
+    assert.equal(publicView!.before, null);
+    for (const message of expectedMessages) assert.deepEqual(synced().find(m => m.id === message.id), message);
   }
   try {
-    let partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    let partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver); reader = await nativeSyncReader(partner);
     for (const [index, platform] of (['qq', 'qq', 'matrix', 'qq'] as const).entries()) {
       const e = event(`source-ui-${index}`, platform);
       if (index === 0) e.message.conversation.name = 'Captured genuine group';
@@ -1228,10 +1249,14 @@ test('retained Post provenance reaches source UI with original body media and ti
       events.push(e);
       const id = postInputId(post.endpoint, e);
       assert.equal((await h.send(e)).status, 202);
-      await eventually(async () => (await partner.snapshot()).results.some(result => result.status === 'completed' && result.sourceIds.includes(id)));
+      await eventually(async () => {
+        const native = await f.nativeState();
+        const completed = native.turns.some((turn: { status: string; items: Array<{ clientId?: string }> }) =>
+          turn.status === 'completed' && turn.items.some(item => item.clientId === id));
+        return completed && synced().some(message => message.id === id);
+      });
       assert.equal((await starts(f)).length, index + 1);
-      const view = await createCodexChatBackend(partner).read();
-      const message = view.messages.find(m => m.id === id);
+      const message = synced().find(m => m.id === id);
       assert.ok(message, `missing shared chat message for ${id}`);
       assert.equal(message.source?.kind, 'post', 'real retained Post source is projected instead of an ordinary bubble');
       assert.deepEqual(message.source, { kind: 'post', platform, conversationType: e.message.conversation.type,
@@ -1248,21 +1273,20 @@ test('retained Post provenance reaches source UI with original body media and ti
     const reads = post.requests.filter(r => r.tool === 'list_conversations').length;
     const backend = createCodexChatBackend(partner);
     await backend.read();
-    const history = await startMessages(backend);
-    for (const message of expectedMessages) assert.deepEqual(history.messages.find(m => m.id === message.id), message);
+    for (const message of expectedMessages) assert.deepEqual(synced().find(m => m.id === message.id), message);
     await connect();
     assert.equal(post.requests.filter(r => r.tool === 'list_conversations').length, reads, 'UI projection performs no remote metadata lookup');
     chat!.close(); chat = undefined; socket = undefined;
-    await h.close(); h = undefined;
-    partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    await reader.close(); reader = undefined; await h.close(); h = undefined;
+    partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver); reader = await nativeSyncReader(partner);
     for (const e of events) assert.equal((await h.send(e)).status, 202);
-    const restored = await createCodexChatBackend(partner).read();
-    for (const message of expectedMessages) assert.deepEqual(restored.messages.find(m => m.id === message.id), message);
+    await eventually(async () => expectedMessages.every(message => synced().some(value => value.id === message.id)));
+    for (const message of expectedMessages) assert.deepEqual(synced().find(m => m.id === message.id), message);
     await connect();
     assert.equal((await starts(f)).length, 4, 'history/duplicates never reingest or execute');
     assert.equal(post.requests.filter(r => r.tool === 'list_conversations').length, reads);
     assert.equal(post.requests.filter(r => r.tool === 'send_message').length, 0);
-  } finally { chat?.close(); socket?.close(); await h?.close(); await s.close(); }
+  } finally { chat?.close(); socket?.close(); await reader?.close(); await h?.close(); await s.close(); }
 });
 
 
@@ -1318,11 +1342,109 @@ test('canonical send-only mention names use strict XOR while event and history c
 });
 
 
-test('Post display suppresses only the exact available shared image and preserves unavailable and other media', async () => {
+test('Post preview waits for media and confirmed native item before its first synced row', async () => {
   const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
+  post.assetMode = 'hold';
+  try {
+    const partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    reader = await nativeSyncReader(partner);
+    const e = event('post-held-first-publication'), id = postInputId(post.endpoint, e);
+    assert.equal((await h.send(e)).status, 202);
+    await eventually(async () => post.assetOpen === 1);
+    assert.equal((await partner.historyStore.postContext(id))?.ready, false);
+    assert.equal(await partner.historyStore.deliveryAttempt(id, partner.historySession()), undefined);
+    assert.equal((await starts(f)).filter(call => call.clientUserMessageId === id).length, 0);
+    const backend = createCodexChatBackend(partner);
+    await eventually(async () => (await backend.read()).messages.some(message => message.id === id));
+    assert.equal((await backend.readSync()).messages.some(message => message.id === id), false);
+    assert.equal(reader.rows().some(row => row.messageId === id), false);
+    post.releaseAsset();
+    await eventually(async () => !!await partner.historyStore.inputSegment(id) && reader!.rows().some(row => row.messageId === id));
+    const rows = reader.rows().filter(row => row.messageId === id);
+    assert.equal(rows.length, 1);
+    const render = JSON.parse(rows[0]!.renderJson) as { images?: Array<{ attachmentId: string }> };
+    assert.equal(render.images?.length, 1);
+    assert.equal((await partner.historyStore.postContext(id))?.ready, true);
+    assert.equal(await partner.historyStore.postAdmissionUnknown(id), false);
+    assert.equal((await starts(f)).filter(call => call.clientUserMessageId === id).length, 1);
+  } finally { post.releaseAsset(); await reader?.close(); await h?.close(); await s.close(); }
+});
+
+test('Post native mismatch stays unknown until the scoped item proves the original input', async () => {
+  const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
+  f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
+  const e = event('post-native-mismatch'), id = postInputId(post.endpoint, e);
+  try {
+    await writeFile(f.appServer.env.FAKE_SERVER_CONTROL!, JSON.stringify({ historyContentOverrides: { [id]: [{ type: 'text', text: 'synthetic mismatch' }] } }));
+    const partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    reader = await nativeSyncReader(partner);
+    assert.equal((await h.send(e)).status, 202);
+    await eventually(async () => (await starts(f)).filter(call => call.clientUserMessageId === id).length === 1 && !!(await f.nativeState()).streamingItem);
+    await partner.historyFence(); await partner.historyIdle();
+    assert.equal((await partner.historyStore.deliveryAttempt(id, partner.historySession()))?.state, 'unknown');
+    assert.equal(await partner.historyStore.inputSegment(id), undefined);
+    const backend = createCodexChatBackend(partner);
+    await eventually(async () => (await backend.read()).messages.some(message => message.id === id));
+    assert.equal((await backend.readSync()).messages.some(message => message.id === id), false);
+    assert.equal(reader.rows().some(row => row.messageId === id), false);
+    assert.equal((await starts(f)).filter(call => call.clientUserMessageId === id).length, 1);
+    await f.streamCommand({ action: 'complete', text: 'synthetic answer' });
+    await eventually(async () => !!await partner.historyStore.inputSegment(id) && reader!.rows().some(row => row.messageId === id));
+    assert.equal(await partner.historyStore.postAdmissionUnknown(id), false);
+    assert.equal(reader.rows().filter(row => row.messageId === id).length, 1);
+    assert.equal((await starts(f)).filter(call => call.clientUserMessageId === id).length, 1);
+  } finally { await reader?.close(); await h?.close(); await s.close(); }
+});
+
+test('Post accepted with a lost native response is confirmed by its scoped item without replay', async () => {
+  const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
+  f.appServer.env.FAKE_DROP_RESPONSE_METHOD = 'turn/start'; f.appServer.requestTimeoutMs = 300;
+  const e = event('post-accepted-response-lost'), id = postInputId(post.endpoint, e);
+  try {
+    const partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    reader = await nativeSyncReader(partner);
+    assert.equal((await h.send(e)).status, 202);
+    await eventually(async () => await f.consumed(id) && !!await partner.historyStore.inputSegment(id)
+      && reader!.rows().some(row => row.messageId === id));
+    assert.equal(await partner.historyStore.postAdmissionUnknown(id), false);
+    assert.equal(reader.rows().filter(row => row.messageId === id).length, 1);
+    assert.equal((JSON.parse(reader.rows().find(row => row.messageId === id)!.renderJson) as { images?: unknown[] }).images?.length, 1);
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal((await starts(f)).filter(call => call.clientUserMessageId === id).length, 1);
+  } finally { await reader?.close(); await h?.close(); await s.close(); }
+});
+
+test('a foreign-session Post admission is not dispatched or published in this session', async () => {
+  const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
+  post.assetMode = 'hold';
+  const e = event('post-foreign-admission'), id = postInputId(post.endpoint, e);
+  try {
+    const partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    reader = await nativeSyncReader(partner);
+    assert.equal((await h.send(e)).status, 202);
+    await eventually(async () => post.assetOpen === 1);
+    assert.equal(await partner.historyStore.beginPostAdmission(id, 'foreign-session'), true);
+    post.releaseAsset();
+    await eventually(async () => (await partner.historyStore.postContext(id))?.ready === true);
+    await partner.historyFence(); await partner.historyIdle();
+    assert.equal(await partner.historyStore.postAdmissionUnknown(id), true);
+    assert.equal(await partner.historyStore.inputSegment(id), undefined);
+    assert.equal(reader.rows().some(row => row.messageId === id), false);
+    assert.equal((await starts(f)).filter(call => call.clientUserMessageId === id).length, 0);
+  } finally { post.releaseAsset(); await reader?.close(); await h?.close(); await s.close(); }
+});
+
+test('Post native sync preserves image references and other media when local bytes disappear', async () => {
+  const s = await setup(), { f, post } = s; let h: Awaited<ReturnType<typeof host>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   const store = await createStorePromise({ storeId: 'post-media-fixture', schema: chatSchema, disableDevtools: true, adapter: makeAdapter({ clientId: 'post-media-fixture', storage: { type: 'in-memory' } }) });
   try {
     const partner = await f.createPartner(); h = await host(partner, f.directory, post.receiver);
+    reader = await nativeSyncReader(partner);
     const e = event('display-media-correspondence');
     const original = e.message.assets[0]!;
     e.message.assets = [original, { ...original, asset_id: 'missing-image', status: 'unavailable', size: null, download_path: null },
@@ -1335,39 +1457,34 @@ test('Post display suppresses only the exact available shared image and preserve
     const call = (await starts(f))[0]!;
     assert(call.input[0]!.text!.includes('[image "ast_example": attached]'), 'native body stays unchanged');
     const backend = createCodexChatBackend(partner);
-    const initial = await backend.historySync({ kind: 'start', sessionId: (await partner.snapshot()).sessionId });
-    assert.equal(initial.kind, 'start'); if (initial.kind !== 'start') throw new Error();
-    let message = (await backend.read()).messages.find(m => m.id === id)!;
-    assert(!message.text.includes('[image "ast_example"'), 'actual available shared attachment represents this exact image part');
+    const sessionId = partner.historySession(), generation = await partner.historyStore.chatSyncGeneration(sessionId);
+    await partner.historyIdle();
+    await eventually(async () => reader!.rows().some(value => value.messageId === id));
+    const row = reader.rows().find(value => value.messageId === id)!;
+    const message = { text: row.text, ...JSON.parse(row.renderJson) };
     assert(message.text.includes('[image "missing-image": unavailable (Post)]'));
     for (const type of ['file', 'audio', 'video']) assert(message.text.includes(`[${type} "${type}": available via Post asset-fetch]`));
     assert.equal(message.images!.length, 1); assert.equal(message.images![0]!.availability, 'available');
     const attachmentId = message.images![0]!.attachmentId;
-    const syncInitial = await backend.historySyncForSync({ kind: 'start', sessionId: initial.sessionId });
-    assert.equal(syncInitial.kind, 'start'); if (syncInitial.kind !== 'start') throw new Error();
-    const syncMessage = syncInitial.records.find(record => record.message.id === id)!.message;
-    const publisher = createChatPublisher(store, initial.sessionId);
+    const shell = await backend.nativeSync.historyTurnPage(undefined, 'desc', 'notLoaded'); assert.ok(shell.turn);
+    const nativePage = await backend.nativeSync.historyItemPage(shell.turn.id, undefined, 'asc');
+    const sourceItem = nativePage.items.find(item => item.type === 'userMessage' && item.clientId === id);
+    if (!sourceItem || typeof sourceItem.id !== 'string') throw new Error('Native Post source is unavailable');
+    const items = await backend.nativeSync.historyItems(shell.turn.id, [sourceItem.id]);
+    assert.equal(await backend.nativeSync.historySourceInItems(shell.turn, items), id);
+    const syncProjection = async () => (await backend.nativeSync.project(shell.turn!, items, id, false)).find(value => value.id === id)!;
+    const syncMessage = await syncProjection();
+    const publisher = createChatPublisher(store, sessionId);
     publisher.publish(syncMessage, 'a0');
     const path = call.input.find(part => part.type === 'localImage')!.path!;
     assert(path.startsWith(f.directory + '/')); await unlink(path);
-    message = (await backend.read()).messages.find(m => m.id === id)!;
-    assert.equal(message.images![0]!.availability, 'missing');
-    assert(message.text.includes('[image "ast_example": attached]'), 'checkpoint status alone cannot hide a nonavailable shared attachment');
-    const syncLive = (await backend.readSync()).messages.find(m => m.id === id)!;
-    const syncAfter = await backend.historySyncForSync({ kind: 'start', sessionId: initial.sessionId });
-    assert.equal(syncAfter.kind, 'start'); if (syncAfter.kind !== 'start') throw new Error();
-    const syncHistory = syncAfter.records.find(record => record.message.id === id)!.message;
-    assert.equal(syncLive.text, syncMessage.text); assert.equal(syncHistory.text, syncMessage.text);
-    assert.equal(syncLive.images![0]!.attachmentId, attachmentId); assert.equal(syncLive.images![0]!.availability, 'missing');
-    assert(syncLive.text.includes('[image "missing-image": unavailable (Post)]'));
-    for (const type of ['file', 'audio', 'video']) assert(syncLive.text.includes(`[${type} "${type}": available via Post asset-fetch]`));
-    publisher.publish(syncLive, 'a0'); publisher.publish(syncHistory, 'a0');
-
-    const after = await backend.historySync({ kind: 'start', sessionId: initial.sessionId });
-    assert.equal(after.kind, 'start'); if (after.kind !== 'start') throw new Error();
-    assert.equal(after.historyId, initial.historyId, 'availability does not rewrite the history prefix');
-    const resume = await backend.historySync({ kind: 'newer', sessionId: initial.sessionId, after: initial.head });
-    assert.equal(resume.kind, 'newer'); if (resume.kind !== 'newer') throw new Error();
-    assert.deepEqual(resume.records, []);
-  } finally { await store.shutdownPromise(); await h?.close(); await s.close(); }
+    const syncHistory = await syncProjection();
+    assert.equal(syncHistory.text, syncMessage.text); assert.equal(row.text, syncMessage.text);
+    assert.equal(syncHistory.images![0]!.attachmentId, attachmentId); assert.equal(syncHistory.images![0]!.availability, 'missing');
+    assert(syncHistory.text.includes('[image "missing-image": unavailable (Post)]'));
+    for (const type of ['file', 'audio', 'video']) assert(syncHistory.text.includes(`[${type} "${type}": available via Post asset-fetch]`));
+    publisher.publish(syncHistory, 'a0');
+    assert.equal(await partner.historyStore.chatSyncGeneration(sessionId), generation, 'availability does not replace the history scope');
+    assert.equal(reader.rows().filter(value => value.messageId === id).length, 1);
+  } finally { await reader?.close(); await store.shutdownPromise(); await h?.close(); await s.close(); }
 });

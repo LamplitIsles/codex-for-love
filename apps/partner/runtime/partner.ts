@@ -1,11 +1,12 @@
 import { uiDispatchesFromTurn } from './ui-dispatch.ts';
+import { NativeMediaHistoryChanged, scanNativeMedia } from './native-media-scan.ts';
 import { createTtsSettings, loadTtsSettings } from './tts-settings.ts';
 import { createBackgroundSettings } from './background-settings.ts';
 import { openMigratedVault } from './migrated-vault.ts';
 import { barkAttempt, createBark } from './bark.ts';
 import { ModelSelection, ModelPreferenceError, WRITABLE_MODELS, REASONING_EFFORTS, type ReasoningPreference, modelUnavailable, readModelPreference, saveModelPreference } from './model-preference.ts';
 import { startManagedAppServer } from './managed-app-server.ts';
-import { postInput, postConversationName, discoverPost, receiverAuthorized, validatePost, type PostAccounts } from './post.ts';
+import { postInput, postInputId, postConversationName, discoverPost, receiverAuthorized, validatePost, type PostAccounts } from './post.ts';
 import { postImage } from './post-assets.ts';
 import type { EventV1 } from './post-contract.ts';
 import { postEndpoint } from './config.ts';
@@ -20,13 +21,15 @@ import { validateUpload, validateSubmission, type FileRef, type Submission, type
 import * as contracts from '@lamplit/contracts';
 import * as contractServer from '@lamplit/contracts/server';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, lstat, mkdir, open, readFile, writeFile, unlink } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { access, lstat, mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { constants as fsConstants } from 'node:fs';
 import { basename, extname, isAbsolute, join, relative, resolve, sep as pathSeparator } from 'node:path';
 import { z } from 'zod';
 import {
   AppServerInvalidRequestError,
-  AppServerRpcError,
   CodexAppServerClient,
   type CodexAppServerClientOptions,
   type ServerNotificationFor,
@@ -34,6 +37,7 @@ import {
 import type { v2 } from '@jaminzhou/codex-app-server-client/protocol';
 import {
   CONTEXT_TOKEN_BUDGET,
+  boundedSavedCompact,
   ensureHookDeclaration,
   formatBootstrapContext,
   selectTextRounds,
@@ -41,7 +45,9 @@ import {
   trustOwnedHooks,
   writeBootstrapFile,
   bootstrapPath,
+  nativeBootstrapProof,
   type HistoryTurnLike,
+  type VerifiedTextRounds,
 } from './context-bootstrap.ts';
 import {
   imageLimits,
@@ -54,12 +60,14 @@ import {
 } from './images.ts';
 import { fileLimits, fileOwner, fileRef, openVerifiedFile, verifyStoredFile } from './files.ts';
 import { createFileOperations, validateManifest } from './file-operations.ts';
-import { Store, type DeliveryAttempt, type StoredFile, type MessageMeta, type MessagePageOptions, type StoredImage, type StoredInput, type StoredInputSegment } from './store.ts';
+import { Store, HistoryScanMismatch, type DeliveryAttempt, type StoredFile, type MessageMeta, type MessagePageOptions, type StoredImage, type StoredInput, type StoredInputSegment } from './store.ts';
+import { historyMediaCollection, readMediaIndexView, type LiveMediaMember, type MediaIndexEntry } from './media-index.ts';
+import { HistoryProjectionMismatch, type NativeProjectionRow } from './history-projection-error.ts';
 import { classifyKeetTrigger, type KeetEventBody } from './keet.ts';
 import { materializeKeetImages } from './keet-images.ts';
 import type { CompanionState } from './relationship-domain.ts';
 import { MOOD_LABELS, affinityStage } from './relationship-domain.ts';
-import { createCompactBoundary, projectContinuity, type CompactionPhase } from './continuity.ts';
+import { projectContinuity } from './continuity.ts';
 import type { CompactionLifecycleState } from './continuity.ts';
 import { SUPPORTED_CODEX_VERSION, type Config, type Credentials } from './config.ts';
 import { loadPrompts } from './load-prompts.ts';
@@ -69,8 +77,10 @@ import { readRelationshipJournal } from './relationship-journal.ts';
 import { PetActivityProjection } from './pet.ts';
 import { localPetClip } from './pet-assets.ts';
 import { completeAlarmOccurrence, dueAlarms, listAlarms } from './alarms.ts';
-import { conversationImageId, pageConversationImages, readConversationImages, withAvailability, writeConversationImages, type ConversationImage, type ConversationImageOrigin } from './conversation-images.ts';
-import { createMediaPublisher, mediaKey, readMediaPage, voiceMessageId, type MediaEntry, type MediaKind } from './conversation-media.ts';
+import { conversationImageId, type ConversationImageOrigin } from './conversation-images.ts';
+import { importLegacyPhotos, readPhoto, readPhotoEntry, readPhotoPage, removeImportedPhotoSnapshot } from './photo-index.ts';
+import { createMediaPublisher, mediaKey, voiceMessageId, type MediaKind } from './conversation-media.ts';
+import { readIndexedMediaPage } from './indexed-conversation-media.ts';
 
 type OfficialItem = Record<string, unknown>;
 type OfficialTurn = {
@@ -92,6 +102,8 @@ type InputIntent = {
   turnId?: string;
   deliveryAttempt?: number;
   deliveryFailed?: boolean;
+  beforeNative?: () => Promise<void>;
+  admitAlarm?: () => Promise<boolean>;
 };
 type KnownMessage = Pick<MessageMeta, 'created' | 'sequence'>;
 type TurnResult = {
@@ -107,7 +119,10 @@ type TurnResult = {
   uiDispatches?: Array<{ itemId: string; ui: unknown }>;
   completedAt?: number;
 };
+type NativeHistoryBatch = { turn: OfficialTurn; items: OfficialItem[]; firstSourceId: string; rows: NativeProjectionRow[];
+  sourceCount: number; media: Array<{ collectionId: string; entries: MediaIndexEntry[] }>; beforeCommit?: () => void };
 const HISTORY_PAGE_MESSAGES = 50;
+const NATIVE_HISTORY_ITEM_PAGE_SIZE = 8;
 const HISTORICAL_FALLBACK_START = new Date(2026, 8, 1).getTime();
 const ALARM_INPUT_PREFIX = '[Partner self-set reminder; not from the Human or Keet]\n';
 
@@ -205,7 +220,7 @@ function turnFrom(value: unknown): OfficialTurn | undefined {
   if (Object.hasOwn(item, 'startedAt')) turn.startedAt = item.startedAt;
   if (Object.hasOwn(item, 'completedAt')) turn.completedAt = item.completedAt;
   if (typeof item.itemsView === 'string') turn.itemsView = item.itemsView;
-  if (Array.isArray(item.items)) turn.items = item.items.filter((entry): entry is OfficialItem => typeof entry === 'object' && entry !== null && !Array.isArray(entry));
+  if (Array.isArray(item.items)) turn.items = item.items.filter((entry): entry is OfficialItem => typeof entry === 'object' && entry !== null && !Array.isArray(entry) && !!timelineKind(entry));
   return turn;
 }
 
@@ -328,6 +343,16 @@ function timelineKind(item: OfficialItem): 'user' | 'text' | 'image' | 'voice' |
         : item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_ui' ? 'ui' : undefined;
 }
 
+// Notifications only choose whether a zero-row item merits an authoritative
+// keyed read; they never establish membership or a history generation.
+function mayAddVisibleItem(item: OfficialItem): boolean {
+  const kind = timelineKind(item);
+  if (kind === 'user') return typeof item.clientId === 'string' && item.clientId.length > 0 && Array.isArray(item.content);
+  if (kind === 'text') return typeof item.text === 'string' && item.text.trim().length > 0;
+  if (item.type === 'imageGeneration') return item.status === 'completed' || item.status === 'failed';
+  return (kind === 'voice' || kind === 'image' || kind === 'ui') && item.status === 'completed' && item.result != null;
+}
+
 function sourceLocation(turn: OfficialTurn, sourceId: string): SourceLocation | undefined {
   for (const item of userItems(turn)) {
     const ids = expandClientId(typeof item.clientId === 'string' ? item.clientId : '');
@@ -402,7 +427,7 @@ async function nativeInput(input: string, images: readonly StoredImage[], store:
     const operation = await store.stagedImages(image.operation_id, sessionId);
     const ref = operation?.refs.find(candidate => candidate.attachmentId === image.id);
     if (!ref?.sticker) { values.push({ type: 'localImage', path: image.path }); continue; }
-    const staged = await store.stagedMedia(image.id, sessionId);
+    const staged = await store.stagedMedia(image.id, sessionId, image.operation_id);
     if (!staged) throw new Error('Sticker model frame unavailable');
     if (!staged.model) throw new Error('Sticker model frame unavailable');
     const data = Buffer.from(staged.model, 'base64');
@@ -453,11 +478,6 @@ function historyImage(path: string, operationId: string, index: number): StoredI
 function noHistoryYet(error: unknown): boolean {
   return error instanceof AppServerInvalidRequestError
     && error.rpcMessage.includes('thread/turns/list is unavailable before first user message');
-}
-
-function noRolloutForThread(error: unknown): boolean {
-  return error instanceof AppServerInvalidRequestError
-    && error.rpcMessage.startsWith('no rollout found for thread id ');
 }
 
 function rpcMessage(error: unknown): string | undefined {
@@ -550,6 +570,11 @@ export async function createPartner(config: Config, credentials: Credentials, de
     validate(FileRefSchema, { attachmentId: 'probe', name: 'probe', mediaType: '', size: fileLimits.maxFileBytes, availability: 'available' });
   } catch { throw new Error('Matching streaming file contracts are required'); }
   const barkAbort = new AbortController();
+  const historyAbort = new AbortController();
+  const historyTasks = new Set<Promise<unknown>>();
+  async function settleHistoryTasks() {
+    while (historyTasks.size) await Promise.allSettled([...historyTasks]);
+  }
   const barkTasks = new Set<Promise<void>>();
   const bark = createBark(config.state, dependencies.barkFetch, barkAbort.signal);
   const currentTtsSettings = () => config.configPath ? loadTtsSettings(config.configPath) : Promise.resolve(createTtsSettings(config.state, () => ({ tts: config.speech?.tts })));
@@ -601,31 +626,33 @@ export async function createPartner(config: Config, credentials: Credentials, de
   const backgroundSettings = await createBackgroundSettings(config.workspace!,config.backgrounds);
   await mkdir(paths.managedRoot, { recursive: true, mode: 0o700 });
   await mkdir(paths.attachments, { recursive: true, mode: 0o700 });
-  const catalogue = new Map<string, ConversationImage>((await readConversationImages(paths.conversationImages)).map((image) => [image.id, image]));
-  let reconcilingCatalogue = false;
-  let reconciledCatalogueIds = new Set<string>();
-  async function catalogueImage(origin: ConversationImageOrigin, image: StoredImage, created: number): Promise<void> {
-    const id = conversationImageId(origin, `${image.operation_id}:${image.id}`);
-    const previous = catalogue.get(id);
-    catalogue.set(id, { id, filename: image.name, path: resolve(image.path), mediaType: image.media_type, created: reconcilingCatalogue ? created : previous?.created ?? created, origin, available: true });
-    reconciledCatalogueIds.add(id);
-    if (!reconcilingCatalogue) await writeConversationImages(paths.conversationImages, await withAvailability([...catalogue.values()]));
-  }
   const store = new Store(paths.database);
+  let importedPhotos: Awaited<ReturnType<typeof importLegacyPhotos>>;
+  try { importedPhotos = await importLegacyPhotos(store, paths.database, paths.conversationImages); }
+  catch (error) { await store.close(); throw error; }
+  if (importedPhotos?.imported) await removeImportedPhotoSnapshot(paths.conversationImages, importedPhotos.snapshot).catch(() => undefined);
+  let photoCollection = importedPhotos?.collectionId ?? '';
+  let photosPublished = importedPhotos !== undefined;
+  async function catalogueImage(origin: ConversationImageOrigin, image: StoredImage, created: number, turnId: string): Promise<MediaIndexEntry> {
+    const id = conversationImageId(origin, `${image.operation_id}:${image.id}`);
+    const previous = readPhotoEntry(paths.database, photoCollection, id);
+    const attachment = await store.imageMetadata(image.id);
+    const linked = attachment?.operation_id === image.operation_id && attachment.path === image.path ? image.id : undefined;
+    return { kind: 'photo', id, createdAt: previous?.createdAt ?? created, turnId,
+      ...(linked ? { attachmentId: linked } : {}), filename: image.name, path: resolve(image.path), mediaType: image.media_type, origin };
+  }
   const fileOperations = createFileOperations(store, paths.attachments);
   let stickers: StickerCatalog;
   try { stickers = await StickerCatalog.open(paths.workspaceRoot); }
   catch (error) { await store.close(); throw error; }
-  const stickerImageRefs = new Map<string, { id: string; version: string }>();
   const now = dependencies.now ?? Date.now;
-  const listeners = new Set<() => void>();
   const chatListeners = new Set<(observation: ChatObservation) => void>();
   const historyListeners = new Set<(turnId: string) => void>();
-  const storedMessages = await store.allMessages();
-  const messageIds = new Set(storedMessages.map((message) => message.id));
-  const messagesById = new Map<string, KnownMessage>(
-    storedMessages.map((message) => [message.id, { created: message.created, sequence: message.sequence }]),
-  );
+  const generationFences = new Set<(session: string, generation: string) => Promise<() => void>>();
+  const indexedItemListeners = new Set<(turnId: string, itemId: string, mayAdd: boolean) => void>();
+  const activeImageRecoveryListeners = new Set<(turnId: string, pending: boolean, needsOrder: boolean) => void>();
+  let readVerifiedContext: ((budget: number, limit: number) => Promise<VerifiedTextRounds | undefined>) | undefined;
+  const messagesById = new Map<string, KnownMessage>();
   const turns = new Map<string, OfficialTurn>();
   /** One turn owns an ordered list of application input identities. */
   const turnInputs = new Map<string, string[]>();
@@ -636,36 +663,41 @@ export async function createPartner(config: Config, credentials: Credentials, de
   const rejectedSteers: InputIntent[] = [];
   const nativeDeliveryAdmissions = new Set<string>();
   const nativeDeliveryChecks = new Set<string>();
-  const nativeDeliveryCheckPending = new Set<string>();
+  const nativeDeliveryCheckPending = new Map<string, { turnId: string; itemId: string }>();
+  const nativeDeliveryPages = new Map<string, Array<{ afterInvocations: bigint; promise: Promise<v2.ThreadItemsListResponse> }>>();
+  let nativeDeliveryLookupSequence = 0n;
   const unresolvedInputIds = new Set<string>();
   const failedPostStarts = new Set<string>(); // Retry only after fresh native history on restart.
+  const failedKeetStarts = new Set<string>();
   const presentationFingerprints = new Map<string, string>();
   const publishedTerminalTurns = new Set<string>();
   const turnControllers = new Map<string, AbortController>();
   let appServer: CodexAppServerClient | undefined;
   let managedServer: Awaited<ReturnType<typeof startManagedAppServer>> | undefined;
   let threadId = '';
-  let historyMode: 'legacy' | 'paginated' | undefined;
   let activeTurnId: string | null = null;
+  let restoredPartialActiveTurnId: string | undefined;
   const notificationLiveTurns = new Set<string>();
   function observeNotificationTurn(id: string): void {
     notificationLiveTurns.delete(id);
     notificationLiveTurns.add(id);
     if (notificationLiveTurns.size > 128) notificationLiveTurns.delete(notificationLiveTurns.values().next().value!);
   }
-  let activeOperationId: string | null = null;
   // The SDK dispatches server requests independently from its serialized
   // notification callbacks. Keep the transport identity being admitted
   // available for the narrow interval in which an app-server turn/tool
   // request can precede the turn/started callback.
   let submittingOperationId: string | null = null;
-  // A locally-known message can still be unresolved after a restart. Only a
-  // completed official turn is a valid compaction anchor.
-  let completedOperationId: string | null = null;
   let interruptPromise: Promise<void> | undefined;
   let recoveryPromise: Promise<void> | undefined;
   let lifecycle: CompactionLifecycleState | undefined;
   let eventSequence = 0;
+  // Increment on receipt, before queued notification handling can yield.
+  let mediaEventSequence = 0;
+  // Only queued notifications need a version: this map must not grow with
+  // the number of items in a long-running turn.
+  const pendingMediaItemEvents = new Map<string, { version: number; pending: number }>();
+  let pendingTerminalNotifications = 0;
   // Observation only: never persisted as transcript, receipts or sentence rows.
   let streaming: { id: string; turnId: string; createdAt: number; text: string } | undefined;
   let completedReply: { turnId: string; itemId: string; text: string } | undefined;
@@ -679,23 +711,46 @@ export async function createPartner(config: Config, credentials: Credentials, de
   };
   let unsubscribeAppServer: Array<() => void> = [];
   let startupPending = false;
+  let deferBootstrap = false;
+  let bootstrapWrites = Promise.resolve();
+  let verifiedResumeContext: { session: string; version: number } | undefined;
+  let firstStartContext: { session: string; work: Promise<void> } | undefined;
+  let firstStartDispatched = false;
+  const readyAlarmAdmissions = new Map<string, string>();
   let compacting = false;
+  let explicitCompactionTurnId: string | undefined;
   let compactAdmissionPending = false;
   let pendingHumanAdmissions = 0;
   let pendingKeetIngress = 0;
   let externalIngressRevision = 0;
   let pendingExternalAdmissions = 0;
   let eventChain: Promise<void> = Promise.resolve();
-  const mediaEntries = new Map<string, MediaEntry[]>();
+  const pendingImages = new Map<string, { session: string; turnId: string; itemId: string; historyId: string; ownerGeneration: string; version: number }>();
+  let imageVersion = 0, imageOverflow = false, imageOverflowRecovered = false, imageOrderInterleaved = false, imageVerification: Promise<void> | undefined, imageVerificationSuspended = false;
+  let recoverActiveImages: (() => Promise<void>) | undefined;
+  let mediaCollection = '', mediaHistoryId = '';
   const mediaCursorKey = mediaKey();
   let mediaReady = false;
   let mediaFaulted = false;
   let mediaWork: Promise<void> = Promise.resolve();
+  let mediaBoundaryPending: Promise<void> | undefined;
+  let requestMediaScan: (() => void) | undefined;
+  let confirmedNativeRepair: { session: string; generation: string; version: number } | undefined;
   let mediaCleanup: Promise<void> = Promise.resolve();
+  const replacedMediaCollections = new Set<string>();
   let mediaPublisher: Awaited<ReturnType<typeof createMediaPublisher>> | undefined;
+  let mediaOwnerAbort: AbortController | undefined;
+  function rememberMediaPublication(): void {
+    const reader = new DatabaseSync(paths.database, { readOnly: true });
+    try {
+      const view = readMediaIndexView(reader, 'live');
+      if (view?.kind === 'live' && view.sessionId === threadId) replacedMediaCollections.add(view.collectionId);
+    } finally { reader.close(); }
+  }
   async function disableMedia(error?: unknown): Promise<void> {
     mediaReady = false; mediaFaulted = true;
     const publisher = mediaPublisher; mediaPublisher = undefined;
+    mediaOwnerAbort?.abort(); mediaOwnerAbort = undefined;
     if (error) processError('media.projection_failed', error);
     if (publisher) {
       const pending = mediaWork;
@@ -705,49 +760,142 @@ export async function createPartner(config: Config, credentials: Credentials, de
       await revoked;
     }
   }
-  async function chatVisible(id: string): Promise<boolean> {
-    const attempt = await store.deliveryAttempt(id, threadId);
-    return !attempt || attempt.state === 'accepted';
+  async function scopedDelivery(id: string) {
+    try { return await store.deliveryAttempt(id, threadId); }
+    catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'MESSAGE_IDENTITY_CONFLICT') return 'foreign' as const;
+      throw error;
+    }
   }
-  function updateMediaTurn(turnId: string, publish = true): Promise<void> {
+  async function chatVisible(id: string): Promise<boolean> {
+    const attempt = await scopedDelivery(id);
+    return attempt !== 'foreign' && (!attempt || attempt.state === 'accepted');
+  }
+  function captureMediaOwner() { return { publisher: mediaPublisher, collection: mediaCollection, generation: mediaHistoryId, session: threadId, signal: mediaOwnerAbort?.signal }; }
+  function updateMediaTurn(turnId: string, changedItem?: OfficialItem, owner = captureMediaOwner(), currentVoiceEvent?: () => boolean): Promise<void> {
+    const { publisher, collection, generation, session } = owner;
     const work = mediaWork.then(async () => {
-      if (mediaFaulted) return;
+      if (!publisher || !collection || !generation || closing || storageError || mediaFaulted || mediaPublisher !== publisher || threadId !== session || mediaHistoryId !== generation || mediaCollection !== collection) return;
       const result = turnResults.get(turnId), turn = turns.get(turnId);
-      const previous = mediaEntries.get(turnId) ?? [];
-      let entries: MediaEntry[] = [];
-      if (!result || !turn) { mediaEntries.delete(turnId); }
-      else {
-        const posts = await store.postSources(result.sourceIds);
-        const matrices = await store.matrixSources(result.sourceIds);
-        for (const id of result.sourceIds) {
+      const entries: Array<Exclude<MediaIndexEntry, { kind: 'photo' }>> = [];
+      const remove: LiveMediaMember[] = [];
+      const guard = () => {
+        publisher.assertActive();
+        if (closing || storageError || mediaFaulted || mediaPublisher !== publisher || threadId !== session || mediaHistoryId !== generation || mediaCollection !== collection) throw new Error('Media publisher unavailable');
+        if (currentVoiceEvent && !currentVoiceEvent()) throw new StaleVoiceMediaUpdate();
+      };
+      if (result && turn) {
+        const sourceIds = changedItem
+          ? changedItem.type === 'userMessage' ? expandClientId(typeof changedItem.clientId === 'string' ? changedItem.clientId : '') : []
+          : result.sourceIds;
+        const posts = await store.postSources(sourceIds);
+        const matrices = await store.matrixSources(sourceIds);
+        for (const id of sourceIds) {
           const meta = messagesById.get(id);
-          if (!meta || !sourceLocation(turn, id) || !await chatVisible(id)) continue;
+          if (!meta || (!changedItem && !sourceLocation(turn, id)) || !await chatVisible(id)) continue;
           const createdAt = matrices.get(id)?.timestamp ?? posts.get(id)?.timestamp ?? meta.created;
-          for (const file of await store.inputFiles(id, fileOwner, threadId)) entries.push({ kind: 'file', messageId: id, createdAt,
-            file: { attachmentId: file.id, name: file.name, size: file.size, mediaType: file.media_type, path: file.path } });
+          for (const file of await store.inputFiles(id, fileOwner, threadId)) entries.push({ kind: 'file', messageId: id, turnId, createdAt, attachmentId: file.id });
         }
-        const slots = await store.timelineSlots(threadId, turnId);
-        const ids = new Set(slots.filter(slot => slot.kind === 'voice').map(slot => slot.itemId));
-        for (const item of turn.items ?? []) if (timelineKind(item) === 'voice' && item.status === 'completed' && typeof item.id === 'string') ids.add(item.id);
         const createdAt = messagesById.get(result.sourceIds[0] ?? '')?.created ?? result.completedAt ?? 0;
-        for (const itemId of ids) {
-          const voice = result.voiceDispatches.find(value => value.itemId === itemId);
-          if (voice) entries.push({ kind: 'voice', messageId: voiceMessageId(resultOperationId(turnId), itemId, voice.id), createdAt, voice: { id: voice.id } });
+        const voices = changedItem ? voiceDispatchesFromTurn({ id: turnId, items: [changedItem] }) : result.voiceDispatches;
+        const next = new Map(voices.map(voice => {
+          const messageId = voiceMessageId(resultOperationId(turnId), voice.itemId, voice.id);
+          return [messageId, { kind: 'voice' as const, messageId, turnId, createdAt, audioId: voice.id, itemId: voice.itemId }] as const;
+        }));
+        if (changedItem?.type === 'mcpToolCall' && changedItem.server === 'companion' && changedItem.tool === 'send_voice' && typeof changedItem.id === 'string') {
+          let after = 0;
+          do {
+            guard();
+            const page = await store.voiceMembersForItem(session, generation, turnId, changedItem.id, after);
+            guard();
+            for (const old of page) {
+              const replacement = next.get(old.messageId);
+              if (!replacement) remove.push({ kind: 'voice', turnId, messageId: old.messageId });
+              else { if (old.createdAt !== replacement.createdAt) entries.push(replacement); next.delete(old.messageId); }
+            }
+            after = page.length === 8 ? page.at(-1)!.entryId : 0;
+          } while (after);
         }
-        entries.sort((a, b) => {
-          const key = (entry: MediaEntry) => JSON.stringify([entry.kind, entry.messageId, entry.kind === 'file' ? entry.file.attachmentId : '']);
-          const left = key(a), right = key(b);
-          return left < right ? -1 : left > right ? 1 : 0;
-        });
-        mediaEntries.set(turnId, entries);
+        entries.push(...next.values());
       }
-      if (publish && mediaReady && !closing && !storageError && JSON.stringify(previous) !== JSON.stringify(entries)) {
-        await mediaPublisher!.publish(threadId, mediaCursorKey, [...mediaEntries.values()].flat());
+      if (!closing && !storageError && !mediaFaulted) {
+        await publisher.assertOwned();
+        guard();
+        // A live projection can be a window, never a complete turn membership.
+        if (remove.length || entries.length) await store.updateLiveMediaMembers(session, generation, turnId, { remove, upsert: entries }, guard);
       }
     });
-    mediaWork = work.catch(error => disableMedia(error));
+    mediaWork = work.catch(error => {
+      if (error instanceof StaleVoiceMediaUpdate || closing || generation !== mediaHistoryId || publisher !== mediaPublisher) return;
+      return disableMedia(error);
+    });
     return mediaWork;
   }
+  class StaleVoiceMediaUpdate extends Error {}
+  // Only IDs and owner identity are retained while a late voice correction is
+  // checked. The native keyed read, not the notification, authorizes removal.
+  const pendingOldVoices = new Map<string, { session: string; turnId: string; itemId: string; owner: ReturnType<typeof captureMediaOwner>; version: number }>();
+  let oldVoiceTask: Promise<void> | undefined, oldVoiceVersion = 0;
+  function kickOldVoiceChecks(): void {
+    if (oldVoiceTask || closing || !pendingOldVoices.size) return;
+    const work = mediaWork.then(async () => {
+      while (!closing && pendingOldVoices.size) {
+        const [key, candidate] = pendingOldVoices.entries().next().value!;
+        const version = candidate.version;
+        const { session, turnId, itemId, owner } = candidate;
+        const current = () => !closing && pendingOldVoices.get(key) === candidate && candidate.version === version
+          && !storageError && !mediaFaulted && mediaPublisher === owner.publisher && threadId === session
+          && mediaHistoryId === owner.generation && mediaCollection === owner.collection;
+        const guard = () => { if (!current()) throw new StaleVoiceMediaUpdate(); owner.publisher!.assertActive(); };
+        try {
+          if (!owner.publisher || !owner.generation || !current()) continue;
+          let after = 0;
+          let page = await store.voiceMembersForItem(session, owner.generation, turnId, itemId, after);
+          guard();
+          if (page.length) {
+            let item: OfficialItem | undefined;
+            try { [item] = await readNativeItems(turnId, [itemId], owner.signal ? AbortSignal.any([historyAbort.signal, owner.signal]) : historyAbort.signal); }
+            catch { item = undefined; } // A missing or unavailable item is not failure evidence.
+            guard();
+            if (item?.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_voice' && item.status === 'failed') {
+              await owner.publisher.assertOwned(); guard();
+              do {
+                const last = page.at(-1)!.entryId;
+                await store.updateLiveMediaMembers(session, owner.generation, turnId, {
+                  remove: page.map(row => ({ kind: 'voice' as const, turnId, messageId: row.messageId })), upsert: [],
+                }, guard);
+                if (page.length < 8) break;
+                after = last;
+                page = await store.voiceMembersForItem(session, owner.generation, turnId, itemId, after);
+                guard();
+              } while (page.length);
+            }
+          }
+        } catch (error) {
+          if (!(error instanceof StaleVoiceMediaUpdate)) throw error;
+        } finally {
+          if (pendingOldVoices.get(key) === candidate && candidate.version === version) pendingOldVoices.delete(key);
+        }
+      }
+    });
+    mediaWork = work.catch(error => { if (!closing) return disableMedia(error); });
+    oldVoiceTask = mediaWork;
+    partner.historyTrack(mediaWork);
+    void mediaWork.finally(() => {
+      oldVoiceTask = undefined;
+      if (!closing && pendingOldVoices.size) kickOldVoiceChecks();
+    });
+  }
+  function queueOldVoiceCheck(turnId: string, itemId: string, failed: boolean): void {
+    const key = JSON.stringify([threadId, turnId, itemId]);
+    const existing = pendingOldVoices.get(key);
+    if (existing) { existing.version = ++oldVoiceVersion; kickOldVoiceChecks(); return; }
+    if (!failed) return;
+    if (pendingOldVoices.size >= 8) { void disableMedia(new Error('Too many pending voice corrections')); return; }
+    pendingOldVoices.set(key, { session: threadId, turnId, itemId, owner: captureMediaOwner(), version: ++oldVoiceVersion });
+    kickOldVoiceChecks();
+  }
+  class StaleImageProjection extends Error {}
   let admission: Promise<void> = Promise.resolve();
   let inputAdmission: Promise<void> = Promise.resolve();
   let closePromise: Promise<void> | undefined;
@@ -755,14 +903,17 @@ export async function createPartner(config: Config, credentials: Credentials, de
   const pet = config.pet.enabled ? new PetActivityProjection(() => { if (!closing) notify(); }) : undefined;
 
   const notify = (observation: ChatObservation = { type: 'change' }) => {
-    for (const listener of listeners) listener();
     for (const listener of chatListeners) listener(observation);
   };
-  function deliveryReceipt(operationId: string, attempt: number, state: 'accepted' | 'failed'): NativeDeliveryReceipt {
-    return { operationId, attempt, state: state === 'accepted' ? 'submitted' : 'failed', messageId: state === 'accepted' ? operationId : null, turnId: state === 'accepted' ? operationTurn(operationId)?.id ?? null : null, error: null };
+  async function deliveryReceipt(operationId: string, attempt: number, state: 'accepted' | 'failed', verifiedTurnId?: string): Promise<NativeDeliveryReceipt> {
+    return { operationId, attempt, state: state === 'accepted' ? 'submitted' : 'failed', messageId: state === 'accepted' ? operationId : null, turnId: state === 'accepted' ? verifiedTurnId ?? await operationTurnId(operationId) ?? null : null, error: null };
   }
   function notifyDelivery(receipt: NativeDeliveryReceipt): void {
     if (closing) return;
+    if (receipt.state === 'submitted' || receipt.state === 'failed') {
+      nativeDeliveryAdmissions.delete(receipt.operationId);
+      nativeDeliveryCheckPending.delete(receipt.operationId);
+    }
     notify({ type: 'delivery', receipt });
     if (receipt.state === 'submitted' && receipt.turnId && isTerminalTurn(turns.get(receipt.turnId))) {
       for (const listener of historyListeners) listener(receipt.turnId);
@@ -820,6 +971,10 @@ export async function createPartner(config: Config, credentials: Credentials, de
     // An in-progress RPC snapshot can arrive after a newer item notification.
     // Keep items already observed for this turn when that snapshot is shorter.
     if (previous?.items && (parsed.items === undefined || (parsed.status === 'inProgress' && parsed.items.length < previous.items.length))) turn.items = previous.items;
+    // Native turn/completed carries only the last answer (or no items). Keep
+    // the already observed active projection; finalized history is read from
+    // the native paginated source by the history scanner.
+    if (previous?.items && isTerminalTurn(parsed)) turn.items = previous.items;
     turns.set(turn.id, turn);
     if (isTerminalTurn(turn)) {
       if (streaming?.turnId === turn.id) streaming = undefined;
@@ -836,89 +991,300 @@ export async function createPartner(config: Config, credentials: Credentials, de
     return turn;
   }
 
-  function operationTurn(operationId: string): OfficialTurn | undefined {
-    for (const [turnId, ids] of turnInputs) {
-      if (ids.includes(operationId)) return turns.get(turnId);
-    }
+  async function operationTurnId(operationId: string): Promise<string | undefined> {
+    if (activeTurnId && turnInputs.get(activeTurnId)?.includes(operationId)) return activeTurnId;
+    const location = await store.inputSegment(operationId);
+    if (!location) return undefined;
+    if (turnInputs.get(location.turn_id)?.includes(operationId)) return location.turn_id;
+    // The native keyed read verifies thread and turn scope; a persisted locator
+    // alone cannot prove that this input is still present after a repair.
+    try {
+      const [item] = await readNativeItems(location.turn_id, [location.item_id]);
+      if (item?.type === 'userMessage' && expandClientId(typeof item.clientId === 'string' ? item.clientId : '')[location.segment_index] === operationId) return location.turn_id;
+    } catch { /* A stale or unavailable locator cannot prove thread membership. */ }
     return undefined;
   }
 
-  async function refreshBootstrap(): Promise<void> {
-    const history = (await readRelationshipJournal(paths.relationshipJournal)).reverse();
-    const rounds = selectTextRounds([...turns.values()] as HistoryTurnLike[], CONTEXT_TOKEN_BUDGET, config.codex.context_round_limit);
-    await writeBootstrapFile(bootstrapPath(paths.workspaceRoot), {
-      startupPending,
-      context: formatBootstrapContext(stateFromHistory(history)),
-      compact: formatBootstrapContext(stateFromHistory(history), rounds),
+  async function operationKnown(operationId: string): Promise<boolean> {
+    if (activeTurnId && turnInputs.get(activeTurnId)?.includes(operationId)) return true;
+    // An unavailable or stale cold locator is still a reason to avoid
+    // submitting the same operation again; it is not a delivery failure.
+    return !!await store.inputSegment(operationId);
+  }
+
+  function writeBootstrap(work: () => Promise<void>): Promise<void> {
+    const task = bootstrapWrites.then(work);
+    bootstrapWrites = task.catch(() => {});
+    return task;
+  }
+
+  async function nativeContextFrontier() {
+    const latest = await readNativeTurnPage(undefined, 'desc', 'notLoaded', historyAbort.signal);
+    const tail = latest.turn ? await readNativeItemPage(latest.turn.id, undefined, 'desc', historyAbort.signal) : undefined;
+    return { lastTurnId: latest.turn?.id ?? null, lastTurnStatus: latest.turn?.status ?? null, lastItemId: tail?.firstItemId ?? null,
+      lastPageHash: createHash('sha256').update(JSON.stringify(tail?.items ?? [])).digest('hex') };
+  }
+
+  async function reusableNativeBootstrap(previous: { threadId?: unknown; context?: unknown; compact?: unknown; native?: unknown } | undefined) {
+    const proof = nativeBootstrapProof(previous?.native);
+    if (!appServer || !threadId || previous?.threadId !== threadId || typeof previous.compact !== 'string' || typeof previous.context !== 'string'
+      || !boundedSavedCompact(previous.context, previous.compact) || !proof
+      || proof.historyId !== await store.chatSyncGeneration(threadId) || proof.budget !== CONTEXT_TOKEN_BUDGET
+      || proof.roundLimit !== config.codex.context_round_limit) return;
+    const session = threadId, version = eventSequence;
+    const frontier = await nativeContextFrontier();
+    return !closing && threadId === session && version === eventSequence
+      && frontier.lastTurnId === proof.lastTurnId && frontier.lastTurnStatus === proof.lastTurnStatus
+      && frontier.lastItemId === proof.lastItemId && frontier.lastPageHash === proof.lastPageHash ? proof : undefined;
+  }
+
+  async function prepareResumeBootstrap(pendingResume = false): Promise<void> {
+    await writeBootstrap(async () => {
+      const path = bootstrapPath(paths.workspaceRoot);
+      let previous: { context?: unknown; compact?: unknown; threadId?: unknown; history?: unknown; native?: unknown } | undefined;
+      try {
+        const value: unknown = JSON.parse(await readFile(path, 'utf8'));
+        if (value && typeof value === 'object' && !Array.isArray(value)) previous = value;
+      } catch (error) {
+        if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      const history = (await readRelationshipJournal(paths.relationshipJournal)).reverse();
+      const context = formatBootstrapContext(stateFromHistory(history));
+      const oldCompact = typeof previous?.compact === 'string' ? previous.compact : '';
+      const oldContext = typeof previous?.context === 'string' ? previous.context : undefined;
+      // A pre-existing excerpt may have been created with the former
+      // oversized-first-round rule. Its complete formatted history must fit
+      // conservatively before it can be handed to the hook during resume.
+      const bounded = oldContext !== undefined && boundedSavedCompact(oldContext, oldCompact);
+      const native = !pendingResume && bounded ? await reusableNativeBootstrap(previous) : undefined;
+      const savedNative = pendingResume ? nativeBootstrapProof(previous?.native) : undefined;
+      const retained = !!(savedNative && previous?.threadId === threadId && bounded
+        && savedNative.budget === CONTEXT_TOKEN_BUDGET && savedNative.roundLimit === config.codex.context_round_limit
+        && savedNative.historyId === await store.chatSyncGeneration(threadId));
+      verifiedResumeContext = native ? { session: threadId, version: eventSequence } : undefined;
+      await writeBootstrapFile(path, {
+        startupPending,
+        context,
+        compact: native || retained ? context + oldCompact.slice(oldContext!.length) : oldCompact,
+        ...(native || retained ? { threadId } : {}),
+        ...(native || retained ? { native: native ?? savedNative } : {}),
+      });
     });
   }
 
-  async function listTurns(): Promise<OfficialTurn[]> {
-    if (!threadId || !appServer) return [];
-    const result: OfficialTurn[] = [];
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    for (;;) {
-      try {
-        const page = await appServer.call('thread/turns/list', {
-          threadId,
-          ...(cursor ? { cursor } : {}),
-          limit: 100,
-          sortDirection: 'asc',
-          itemsView: 'full',
-        });
-        const data = page.data;
-        result.push(...data.map(turnFrom).filter((turn): turn is OfficialTurn => Boolean(turn)));
-        const next = page.nextCursor;
-        if (next === null) break;
-        if (!next || !data.length || seen.has(next)) throw new Error('Incomplete or cyclic turn history pagination');
-        seen.add(next);
-        cursor = next;
-      } catch (error) {
-        if (result.length === 0 && noHistoryYet(error)) return [];
-        throw error;
-      }
+  async function refreshBootstrap(verified?: VerifiedTextRounds, expectedVersion?: number): Promise<void> {
+    if (deferBootstrap) return;
+    if (verified === undefined) {
+      verified = await readVerifiedContext?.(CONTEXT_TOKEN_BUDGET, config.codex.context_round_limit);
+      if (verified === undefined) { await prepareResumeBootstrap(); return; }
     }
-    return result;
+    const session = threadId;
+    const rounds = verified?.rounds ?? selectTextRounds([...turns.values()] as HistoryTurnLike[], CONTEXT_TOKEN_BUDGET, config.codex.context_round_limit);
+    await writeBootstrap(async () => {
+      const history = (await readRelationshipJournal(paths.relationshipJournal)).reverse();
+      if (verified?.native && await store.chatSyncGeneration(session) !== verified.native.historyId) return;
+      if (closing || threadId !== session || (expectedVersion !== undefined && (pendingTerminalNotifications || eventSequence !== expectedVersion))) return;
+      await writeBootstrapFile(bootstrapPath(paths.workspaceRoot), {
+        startupPending,
+        ...(threadId ? { threadId } : {}),
+        ...(verified ? { history: verified.history } : {}),
+        ...(verified?.native ? { native: verified.native } : {}),
+        context: formatBootstrapContext(stateFromHistory(history)),
+        compact: formatBootstrapContext(stateFromHistory(history), rounds),
+      }, () => !closing && threadId === session && (expectedVersion === undefined || (!pendingTerminalNotifications && eventSequence === expectedVersion)));
+    });
+  }
+
+  async function waitForFirstStartContext(session: string): Promise<boolean> {
+    const pending = firstStartContext;
+    if (firstStartDispatched || !pending || pending.session !== session) return false;
+    if (historyAbort.signal.aborted) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        pending.work.catch(() => undefined),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, 1000);
+          onAbort = resolve;
+          historyAbort.signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) historyAbort.signal.removeEventListener('abort', onAbort);
+      if (firstStartContext === pending) firstStartContext = undefined;
+    }
+    return true;
+  }
+
+  async function readNativeItems(turnId: string, itemIds: readonly string[], signal?: AbortSignal): Promise<OfficialItem[]> {
+    if (!threadId || !appServer) throw new Error('Partner is unavailable');
+    if (!turnId || itemIds.length < 1 || itemIds.length > 100 || itemIds.some(id => !id) || new Set(itemIds).size !== itemIds.length) throw new Error('Invalid native item locators');
+    const session = threadId;
+    const page = await appServer.call('thread/items/read', { threadId: session, turnId, itemIds: [...itemIds] }, { signal });
+    if (threadId !== session) throw new Error('History session changed');
+    const remaining = new Set(itemIds);
+    return page.data.map(entry => {
+      const item = record(entry.item);
+      const id = typeof item.id === 'string' ? item.id : '';
+      if (entry.turnId !== turnId || !remaining.delete(id)) throw new Error('Invalid native item response');
+      return item;
+    });
+  }
+
+  async function readNativeTurnPage(cursor?: string, direction: 'asc' | 'desc' = 'asc', itemsView: 'notLoaded' | 'summary' = 'notLoaded', signal?: AbortSignal) {
+    if (!appServer || !threadId) throw new Error('Partner is unavailable');
+    try {
+      const page = await appServer.call('thread/turns/list', {
+        threadId, ...(cursor ? { cursor } : {}), limit: 1, sortDirection: direction, itemsView,
+      }, { signal });
+      const turn = page.data[0] && turnFrom(page.data[0]);
+      if (page.data.length > 1 || (page.data.length && (!turn || !page.backwardsCursor)) || (!page.data.length && page.nextCursor !== null)) throw new Error('Invalid native turn page');
+      return { turn, nextCursor: page.nextCursor, backwardsCursor: page.backwardsCursor };
+    } catch (error) {
+      if (!cursor && noHistoryYet(error)) return { turn: undefined, nextCursor: null, backwardsCursor: null };
+      throw error;
+    }
+  }
+
+  async function readNativeItemPage(turnId: string, cursor?: v2.ThreadItemsListCursor, direction: 'asc' | 'desc' = 'asc', signal?: AbortSignal) {
+    if (!threadId || !appServer) throw new Error('Partner is unavailable');
+    const session = threadId;
+    const page = await appServer.call('thread/items/list', {
+      threadId: session, turnId, ...(cursor ? { cursor } : {}), limit: NATIVE_HISTORY_ITEM_PAGE_SIZE,
+      sortDirection: direction, deferOutput: { commandExecution: true, mcpToolCall: true },
+    }, { signal });
+    if (threadId !== session) throw new Error('History session changed');
+    const items: OfficialItem[] = [];
+    let firstItemId: string | undefined, lastItemId: string | undefined;
+    for (const entry of page.data) {
+      if ('item' in entry && entry.turnId !== turnId) throw new Error('Invalid native item response');
+      let item = record('item' in entry ? entry.item : entry);
+      const physicalId = typeof item.id === 'string' ? item.id : '';
+      if (!physicalId) throw new Error('Invalid native item response');
+      firstItemId ??= physicalId;
+      lastItemId = physicalId;
+      if (!timelineKind(item)) continue;
+      if ('item' in entry && entry.outputDeferred) {
+        const id = typeof item.id === 'string' ? item.id : '';
+        if (!id) throw new Error('Deferred native item has no identity');
+        const [match] = await readNativeItems(turnId, [id], signal);
+        if (!match) throw new Error('Deferred native item is unavailable');
+        item = match;
+      }
+      items.push(item);
+    }
+    if (page.nextCursor !== null && (!page.nextCursor || !page.data.length || page.nextCursor === cursor)) throw new Error('Incomplete or cyclic turn item pagination');
+    return { items, sourceCount: page.data.length, firstItemId, lastItemId, nextCursor: page.nextCursor, backwardsCursor: page.backwardsCursor };
   }
 
   async function listTurnItems(turnId: string): Promise<OfficialItem[]> {
     if (!threadId || !appServer) return [];
     const result: OfficialItem[] = [];
     let cursor: string | undefined;
-    const seen = new Set<string>();
+    // Brent's cycle detector avoids retaining one cursor for every item page.
+    let checkpoint: string | undefined, interval = 1, sinceCheckpoint = 0;
     for (;;) {
-      const page = await appServer.call('thread/items/list', {
-        threadId,
-        turnId,
-        ...(cursor ? { cursor } : {}),
-        limit: 100,
-        sortDirection: 'asc',
-      });
-      const data = page.data;
-      for (const entry of data) {
-        const item = record('item' in entry ? entry.item : entry);
-        if (typeof item.type === 'string') result.push(item);
-      }
+      const page = await readNativeItemPage(turnId, cursor);
+      result.push(...page.items);
       const next = page.nextCursor;
       if (next === null) break;
-      if (!next || !data.length || seen.has(next)) throw new Error('Incomplete or cyclic turn item pagination');
-      seen.add(next);
+      if (!next || !page.sourceCount || next === cursor || next === checkpoint) throw new Error('Incomplete or cyclic turn item pagination');
+      if (++sinceCheckpoint === interval) { checkpoint = next; interval *= 2; sinceCheckpoint = 0; }
       cursor = next;
     }
     return result;
   }
 
+  async function inspectNotificationReply(turnId: string, hasOtherReply: () => boolean): Promise<{ hasItems: boolean; hasAnswer: boolean }> {
+    if (hasOtherReply()) {
+      const sourceId = turnResults.get(turnId)?.sourceIds[0];
+      const segment = sourceId ? await store.inputSegment(sourceId) : undefined;
+      if (sourceId && segment?.turn_id === turnId) {
+        try {
+          const [item] = await readNativeItems(turnId, [segment.item_id], barkAbort.signal);
+          if (item?.type === 'userMessage' && expandClientId(typeof item.clientId === 'string' ? item.clientId : '')[segment.segment_index] === sourceId && hasOtherReply()) {
+            return { hasItems: true, hasAnswer: false };
+          }
+        } catch { /* An unavailable locator is not negative evidence. */ }
+      }
+    }
+    let cursor: string | undefined, checkpoint: string | undefined, interval = 1, sinceCheckpoint = 0;
+    let hasItems = false, hasAnswer = false;
+    for (;;) {
+      const page = await readNativeItemPage(turnId, cursor);
+      hasItems ||= page.items.length > 0;
+      hasAnswer ||= page.items.some(item => isAnswer(item) && typeof item.text === 'string' && item.text.trim().length > 0);
+      if (barkAbort.signal.aborted || page.nextCursor === null || (hasItems && (hasAnswer || hasOtherReply()))) return { hasItems, hasAnswer };
+      const next = page.nextCursor;
+      if (!next || !page.sourceCount || next === cursor || next === checkpoint) throw new Error('Incomplete or cyclic turn item pagination');
+      if (++sinceCheckpoint === interval) { checkpoint = next; interval *= 2; sinceCheckpoint = 0; }
+      cursor = next;
+    }
+  }
+
   function mergeItem(turnId: string, item: OfficialItem): boolean {
     const turn = turns.get(turnId);
     const itemId = typeof item.id === 'string' ? item.id : '';
-    if (!turn || !itemId) return false;
+    if (!turn || !itemId || !timelineKind(item)) return false;
     const items = [...(turn.items ?? [])];
     const index = items.findIndex((candidate) => candidate.id === itemId);
     if (index < 0) items.push(item);
     else items[index] = item;
     turn.items = items;
     return true;
+  }
+
+  async function limitActiveItems(turn: OfficialTurn): Promise<void> {
+    if (!isActiveTurn(turn) || !turn.items || turn.items.length <= 64) return;
+    const firstSource = turnInputs.get(turn.id)?.[0];
+    const firstUser = turn.items.find(item => item.type === 'userMessage'
+      && firstSource && expandClientId(typeof item.clientId === 'string' ? item.clientId : '').includes(firstSource))
+      ?? turn.items.find(item => item.type === 'userMessage' && expandClientId(typeof item.clientId === 'string' ? item.clientId : '').length > 0);
+    const ids = turn.items.flatMap(item => typeof item.id === 'string' ? [item.id] : []);
+    const slots = await selectedTimelineSlots(turn.id, ids);
+    const positions = new Map(slots.map(slot => [slot.itemId, slot.position]));
+    const lastPosition = slots.at(-1)?.position ?? 0;
+    const recent = turn.items.map((item, index) => ({ item, order: typeof item.id === 'string' ? positions.get(item.id) ?? lastPosition + index + 1 : lastPosition + index + 1 }))
+      .sort((a, b) => a.order - b.order).slice(-64);
+    const keep = new Set(recent.map(value => value.item));
+    if (firstUser) keep.add(firstUser);
+    if (streaming?.turnId === turn.id) {
+      const active = turn.items.find(item => item.id === streaming?.id);
+      if (active) keep.add(active);
+    }
+    const droppedSources = new Set<string>();
+    for (const item of turn.items) {
+      if (keep.has(item) || item.type !== 'userMessage') continue;
+      const ids = expandClientId(typeof item.clientId === 'string' ? item.clientId : '');
+      let safe = true;
+      for (const [index, id] of ids.entries()) {
+        const segment = await store.inputSegment(id);
+        if (!segment || segment.turn_id !== turn.id || segment.item_id !== item.id || segment.segment_index !== index
+          || !observedInputIds.has(id) || unresolvedInputIds.has(id) || nativeDeliveryAdmissions.has(id)
+          || [...pendingStarts.values(), ...pendingSteers, ...rejectedSteers].some(intent => intent.ids.includes(id))) { safe = false; break; }
+      }
+      if (!safe) keep.add(item);
+      else for (const id of ids) droppedSources.add(id);
+    }
+    turn.items = turn.items.filter(item => keep.has(item));
+    if (droppedSources.size) {
+      turnInputs.set(turn.id, (turnInputs.get(turn.id) ?? []).filter(id => !droppedSources.has(id)));
+      for (const id of droppedSources) { observedInputIds.delete(id); messagesById.delete(id); }
+    }
+  }
+
+  async function selectedTimelineSlots(turnId: string, itemIds: string[]) {
+    const slots: Awaited<ReturnType<typeof store.timelineSlots>> = [];
+    for (let offset = 0; offset < itemIds.length; offset += 100) slots.push(...await store.timelineSlots(threadId, turnId, itemIds.slice(offset, offset + 100)));
+    return slots.sort((a, b) => a.position - b.position);
+  }
+
+  async function selectedCompletedItems(turnId: string, itemIds: string[]) {
+    const completed = new Set<string>();
+    for (let offset = 0; offset < itemIds.length; offset += 100) for (const id of await store.completedChatItems(turnId, itemIds.slice(offset, offset + 100))) completed.add(id);
+    return completed;
   }
 
   async function reconcileTurn(turnId: string, candidate?: unknown, forceItems = false): Promise<OfficialTurn | undefined> {
@@ -930,8 +1296,8 @@ export async function createPartner(config: Config, credentials: Credentials, de
       if (!turn) return undefined;
     }
     const items = turn.items;
-    const needsItems = forceItems || !items || (turn.itemsView !== undefined && turn.itemsView !== 'full') || !userItem(turn)
-      || (turn.status === 'completed' && !items.some((item) => item.type === 'agentMessage'));
+    const needsItems = forceItems || (turn.id !== restoredPartialActiveTurnId && (!items || (turn.itemsView !== undefined && turn.itemsView !== 'full') || !userItem(turn)
+      || (turn.status === 'completed' && !items.some((item) => item.type === 'agentMessage'))));
     if (needsItems) {
       const loaded = await listTurnItems(turnId);
       if (loaded.length || !turn.items || turn.itemsView !== 'full') {
@@ -946,11 +1312,9 @@ export async function createPartner(config: Config, credentials: Credentials, de
     const active = [...turns.values()].find(isActiveTurn);
     if (active) {
       activeTurnId = active.id;
-      activeOperationId = sourceIdsForTurn(active.id)[0] ?? null;
       if (!turnControllers.has(active.id)) turnControllers.set(active.id, new AbortController());
     } else if (!compacting) {
       activeTurnId = null;
-      activeOperationId = null;
     }
     if (completedReply?.turnId !== activeTurnId) completedReply = undefined;
   }
@@ -966,7 +1330,8 @@ export async function createPartner(config: Config, credentials: Credentials, de
     if (!previous || previous.error !== error) await store.markAttachmentError(sourceId, error);
   }
 
-  async function projectGeneratedImage(operationId: string, sourceIds: readonly string[], item: OfficialItem, created: number): Promise<string | undefined> {
+  async function projectGeneratedImage(turnId: string, sourceIds: readonly string[], item: OfficialItem, currentEvent?: () => boolean): Promise<string | undefined> {
+    const operationId = resultOperationId(turnId), sessionId = threadId;
     if (item.type !== 'imageGeneration') return undefined;
     if (item.status === 'failed') {
       processError('image.generation_failed', new Error(imageFailure('failed')), { operationId, itemId: item.id });
@@ -975,31 +1340,36 @@ export async function createPartner(config: Config, credentials: Credentials, de
     if (item.status !== 'completed') return undefined;
     const itemId = typeof item.id === 'string' ? item.id : '';
     if (!itemId) return undefined;
-    const existing = await store.generatedImageForItem(operationId, itemId);
-    if (existing) {
-      try {
-        await access(existing.path);
-        await catalogueImage('agent', existing, created);
-        return existing.id;
-      } catch {
-        storageError = true; await disableMedia();
-        await markAttachmentError(sourceIds, imageFailure('unavailable'));
-        processError('image.persistence_failed', new Error(imageFailure('unavailable')), { operationId, itemId });
-        return undefined;
-      }
-    }
     try {
-      const generated = await materializeGeneratedImage(paths.workspaceRoot, operationId, item);
-      if (!generated) {
-        storageError = true; await disableMedia();
-        await markAttachmentError(sourceIds, imageFailure('unavailable'));
-        processError('image.persistence_failed', new Error(imageFailure('unavailable')), { operationId, itemId: item.id });
-        return undefined;
+      const verified = await store.scopedGeneratedImageForItem(sessionId, operationId, itemId);
+      if (closing || threadId !== sessionId || (currentEvent && !currentEvent())) return undefined;
+      // This exact session/turn/item was already proved while its native PNG
+      // was available. Its saved attachment remains the reference on replay.
+      const saved = verified?.sticker === null && verified.image.media_type === 'image/png'
+        ? { ...verified.image, media_type: 'image/png' as const } : undefined;
+      if (saved && !currentEvent) return saved.id;
+      let generated;
+      try { generated = await materializeGeneratedImage(paths.workspaceRoot, operationId, item, saved); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || typeof item.savedPath !== 'string') throw error;
+        // A missing native artifact is not a storage failure. Inline native
+        // bytes can still prove the image; otherwise only an exact saved
+        // association is eligible for reuse.
+        generated = typeof item.result === 'string' && item.result.trim()
+          ? await materializeGeneratedImage(paths.workspaceRoot, operationId, { ...item, savedPath: undefined }, saved) : undefined;
       }
-      await store.saveGeneratedImage(generated, itemId);
-      await catalogueImage('agent', generated, created);
+      if (!generated) {
+        if (!saved) processLog('image.native_source_unavailable', { operationId, itemId, reason: 'no_scoped_reference' });
+        return saved?.id;
+      }
+      if (saved?.id === generated.id) return saved.id;
+      await store.saveGeneratedImage(generated, itemId, { sessionId, sticker: null }, () => {
+        if (currentEvent && !currentEvent()) throw new StaleImageProjection();
+        if (closing || storageError || threadId !== sessionId) throw new Error('Image projection session changed');
+      });
       return generated.id;
     } catch (error) {
+      if (error instanceof StaleImageProjection || closing || threadId !== sessionId) return undefined;
       storageError = true; await disableMedia();
       await markAttachmentError(sourceIds, imageFailure('unavailable'));
       processError('image.persistence_failed', error, { operationId, itemId: item.id, failureCode: 'store_write_failed' });
@@ -1007,7 +1377,8 @@ export async function createPartner(config: Config, credentials: Credentials, de
     }
   }
 
-  async function projectSticker(operationId: string, sourceIds: readonly string[], item: OfficialItem, created: number): Promise<string | undefined> {
+  async function projectSticker(turnId: string, sourceIds: readonly string[], item: OfficialItem, currentEvent?: () => boolean): Promise<string | undefined> {
+    const operationId = resultOperationId(turnId), sessionId = threadId;
     if (item.type !== 'mcpToolCall' || item.status !== 'completed' || item.server !== 'companion' || item.tool !== 'send_sticker' || typeof item.id !== 'string' || !item.id) return undefined;
     const result = record(item.result); if (result.isError === true || !Array.isArray(result.content) || result.content.length < 1 || result.content.length > 2) return undefined;
     if (result.content.length === 2) { const frame = record(result.content[1]); if (frame.type !== 'image' || frame.mimeType !== 'image/jpeg' || typeof frame.data !== 'string' || frame.data.length > 426_668) return undefined; }
@@ -1016,13 +1387,35 @@ export async function createPartner(config: Config, credentials: Credentials, de
     const parsed = z.object({ kind: z.literal('sticker'), id: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/u), version: z.string().regex(/^[a-f0-9]{64}$/u), name: z.string().min(1).refine(value => [...value].length <= 160), tags: z.array(z.string().min(1).refine(value => [...value].length <= 80)).max(32), mediaType: z.enum(['image/png','image/jpeg','image/webp','image/gif']) }).strict().safeParse(raw);
     if (!parsed.success) return undefined;
     try {
-      const value = parsed.data; const asset = await stickers.historicalAsset(value.id, value.version);
-      if (asset.mediaType !== value.mediaType) throw new Error('Sticker MIME changed');
+      const value = parsed.data;
       const imageId = createHash('sha256').update(JSON.stringify([operationId, item.id, value.id, value.version])).digest('hex');
+      // An existing native item already owns this exact image reference.
+      // Its saved bytes remain readable even if the sticker catalogue changed.
+      const existing = await store.scopedGeneratedImageForItem(sessionId, operationId, item.id);
+      if (closing || threadId !== sessionId || (currentEvent && !currentEvent())) return undefined;
+      if (existing?.image.id === imageId && existing.image.media_type === value.mediaType
+        && existing.sticker?.id === value.id && existing.sticker.version === value.version) return imageId;
+      // Older saved stickers can be identified directly by the complete
+      // native sticker identity, whose derived ID includes this turn and item.
+      // A path match or another session's ownership alone cannot establish it.
+      const legacy = await store.generatedImageForItem(operationId, item.id);
+      if (legacy?.id === imageId && legacy.media_type === value.mediaType) {
+        await store.saveGeneratedImage(legacy, item.id, { sessionId, sticker: { id: value.id, version: value.version } }, () => {
+          if (currentEvent && !currentEvent()) throw new StaleImageProjection();
+          if (closing || storageError || threadId !== sessionId) throw new Error('Sticker projection session changed');
+        });
+        return imageId;
+      }
+      const asset = await stickers.historicalAsset(value.id, value.version);
+      if (asset.mediaType !== value.mediaType) throw new Error('Sticker MIME changed');
       const image: StoredImage = { id: imageId, operation_id: operationId, name: value.name, media_type: asset.mediaType, path: asset.path };
-      await store.saveGeneratedImage(image, item.id); stickerImageRefs.set(imageId, { id: value.id, version: value.version });
-      await catalogueImage('agent', image, created); return imageId;
+      await store.saveGeneratedImage(image, item.id, { sessionId, sticker: { id: value.id, version: value.version } }, () => {
+        if (currentEvent && !currentEvent()) throw new StaleImageProjection();
+        if (closing || storageError || threadId !== sessionId) throw new Error('Image projection session changed');
+      });
+      return imageId;
     } catch (error) {
+      if (error instanceof StaleImageProjection || closing || threadId !== sessionId) return undefined;
       storageError = true; await disableMedia(); await markAttachmentError(sourceIds, 'Sticker image unavailable');
       processError('sticker.persistence_failed', error, { operationId, itemId: item.id }); return undefined;
     }
@@ -1115,22 +1508,67 @@ export async function createPartner(config: Config, credentials: Credentials, de
     };
   }
 
-  async function projectTurn(turn: OfficialTurn, touchRevision = true, strict = false): Promise<void> {
+  async function materializeTurnInputs(turn: OfficialTurn, sourceIds: readonly string[], strict: boolean, cache: boolean): Promise<Map<string, StoredInput>> {
     const inputs = userItems(turn);
-    if (!inputs.length) return;
-    const officialIds = officialInputIds(turn);
-    const sourceIds = mergeTurnInputIds(turn.id, officialIds);
-    if (!sourceIds.length) return;
     const sourceInputs = new Map<string, StoredInput>();
     for (const [index, sourceId] of sourceIds.entries()) {
       const fallback = sourceLocation(turn, sourceId)?.item ?? inputs[index];
-      sourceInputs.set(sourceId, await inputForSource(sourceId, fallback, index));
+      // A newly materialized source has no prior attachment identity. Its
+      // native item's own content position is stable across physical pages.
+      sourceInputs.set(sourceId, await inputForSource(sourceId, fallback, 0));
     }
     const segments = new Map<string, Omit<StoredInputSegment, 'message_id'>>();
     for (const item of inputs) {
       const ids = expandClientId(typeof item.clientId === 'string' ? item.clientId : '');
       if (!ids.length) continue;
       const itemId = officialItemId(item) || ids[0]!;
+      const pendingKeet = await Promise.all(ids.map(id => id.startsWith('keet:webhook:') ? store.keetDispatch(id) : undefined));
+      if (pendingKeet.some(Boolean)) {
+        if (pendingKeet.some(value => value && value.sessionId !== null && value.sessionId !== threadId)) throw new Error('Final history is awaiting delivery reconciliation');
+        const [native] = await readNativeItems(turn.id, [itemId]);
+        if (native?.type !== 'userMessage' || native.id !== itemId || native.clientId !== item.clientId || !Array.isArray(native.content)) {
+          throw new Error('Final history is awaiting delivery reconciliation');
+        }
+        const parts = native.content.map(record);
+        if (parts.some(part => part.type !== 'text' && part.type !== 'localImage')
+          || parts.some(part => part.type === 'text' && (typeof part.text !== 'string' || (part.text_elements !== undefined && (!Array.isArray(part.text_elements) || part.text_elements.length))))) {
+          throw new Error('Final history is awaiting delivery reconciliation');
+        }
+        const expectedText = ids.map(id => sourceInputs.get(id)?.input ?? '').join('\n');
+        const nativeText = parts.filter(part => part.type === 'text').map(part => part.text).join('');
+        const nativeImages = parts.filter(part => part.type === 'localImage').map(part => part.path);
+        let imageOffset = 0;
+        for (let i = 0; i < ids.length; i++) {
+          const source = sourceInputs.get(ids[i]!);
+          if (!source) throw new Error('Final history is awaiting delivery reconciliation');
+          if (pendingKeet[i] && !isDeepStrictEqual(nativeImages.slice(imageOffset, imageOffset + source.images.length), source.images.map(image => image.path))) {
+            throw new Error('Final history is awaiting delivery reconciliation');
+          }
+          if (pendingKeet[i]) for (const image of source.images) {
+            try {
+              if (!isUnder(paths.attachments, image.path)) throw new Error('Invalid Keet image');
+              const file = await open(image.path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+              try {
+                const info = await file.stat();
+                if (!info.isFile() || info.size < 1 || info.size > imageLimits.maxImageBytes) throw new Error('Invalid Keet image');
+                const bytes = Buffer.alloc(info.size);
+                let offset = 0;
+                while (offset < bytes.length) {
+                  const part = await file.read(bytes, offset, bytes.length - offset, offset);
+                  if (!part.bytesRead) throw new Error('Keet image changed');
+                  offset += part.bytesRead;
+                }
+                if ((await file.read(Buffer.alloc(1), 0, 1, offset)).bytesRead) throw new Error('Keet image changed');
+                // Keet materializes each received image as a one-image input.
+                const id = createHash('sha256').update(JSON.stringify([ids[i], 0, image.media_type, image.name])).update(bytes).digest('hex');
+                if (id !== image.id) throw new Error('Keet image changed');
+              } finally { await file.close(); }
+            } catch { throw new Error('Final history is awaiting delivery reconciliation'); }
+          }
+          imageOffset += source.images.length;
+        }
+        if (expectedText !== nativeText || imageOffset !== nativeImages.length) throw new Error('Final history is awaiting delivery reconciliation');
+      }
       let textOffset = 0;
       for (const [segmentIndex, sourceId] of ids.entries()) {
         const source = sourceInputs.get(sourceId);
@@ -1154,8 +1592,12 @@ export async function createPartner(config: Config, credentials: Credentials, de
       if (ids.length > 1) {
         const expected = ids.map((sourceId) => sourceInputs.get(sourceId)?.input ?? '').join('\n');
         if (expected !== (textFromUserItem(item) ?? '')) {
-          const allKnown = ids.every((sourceId) => messageIds.has(sourceId));
-          if (strict || !allKnown) throw projectionError('PROTOCOL_RECONCILE_FAILED', `Official merged user item ${itemId} does not match acknowledged source segments`);
+          let allKnown = true, hasPending = false;
+          for (const sourceId of ids) {
+            if (!await store.messageMeta(sourceId)) allKnown = false;
+            if (await store.inputPayload(sourceId)) hasPending = true;
+          }
+          if (strict || !allKnown || hasPending) throw projectionError('PROTOCOL_RECONCILE_FAILED', `Official merged user item ${itemId} does not match acknowledged source segments`);
         }
       }
     }
@@ -1173,26 +1615,53 @@ export async function createPartner(config: Config, credentials: Credentials, de
       // Local admission owns an existing identity and its input fingerprint.
       // Event snapshots can acknowledge its position but must never re-admit
       // it with potentially in-progress provider content.
-      let message = messagesById.get(sourceId);
+      let message = cache ? messagesById.get(sourceId) : undefined;
       if (!message) {
-        const created = turnTime(turn.startedAt, now());
-        const stored = await store.ensureMessage(sourceId, created, source.input, source.images);
-        messageIds.add(sourceId);
+        const stored = await store.messageMeta(sourceId) ?? await store.ensureMessage(sourceId, turnTime(turn.startedAt, now()), source.input, source.images);
         message = { created: stored.created, sequence: stored.sequence };
-        messagesById.set(sourceId, message);
+        if (cache) messagesById.set(sourceId, message);
       }
-      if (!sourceId.startsWith('keet:')) for (const image of source.images) {
-        const origin = isUnder(join(paths.managedRoot, 'historical-media'), image.path) ? 'historical' : 'human';
-        const imageCreated = origin === 'historical'
-          ? recordedTurnTime(turn.startedAt) ?? historicalFallbackTime(message.sequence)
-          : message.created;
-        await catalogueImage(origin, image, imageCreated);
+      if (location) {
+        // A native-looking item does not establish an unknown Human
+        // admission. Do not retire any pending payload or create a split
+        // locator until delivery reconciliation has proved acceptance.
+        const delivery = await scopedDelivery(sourceId);
+        if (delivery === 'foreign' || delivery?.state === 'unknown') continue;
+        await store.markObserved(sourceId, segment, threadId);
+        failedKeetStarts.delete(sourceId);
       }
-      await store.markObserved(sourceId, segment);
     }
+    return sourceInputs;
+  }
+
+  async function materializeHistorySources(turn: OfficialTurn, items: readonly OfficialItem[], strict = false): Promise<string[]> {
+    const session = threadId;
+    const part = { ...turn, items: [...items] };
+    await reconcileTerminalDeliveries(part);
+    for (const item of userItems(part)) await reconcilePostSource(part, item);
+    const ids = officialInputIds(part);
+    for (const id of ids) if (!await chatVisible(id)) throw new Error('Final history is awaiting delivery reconciliation');
+    if (closing || threadId !== session) throw new Error('History session changed');
+    if (ids.length) await materializeTurnInputs(part, ids, strict, false);
+    if (closing || threadId !== session) throw new Error('History session changed');
+    return ids;
+  }
+
+  type PreparedImage = { itemId: string; imageId?: string };
+  async function projectTurn(turn: OfficialTurn, touchRevision = true, strict = false, completePhotoTurn = false, changedItem?: OfficialItem, owner?: ReturnType<typeof captureMediaOwner>, partialMedia = false, currentMediaEvent?: () => boolean, prepared?: PreparedImage): Promise<void> {
+    const sessionId = threadId;
+    await limitActiveItems(turn);
+    const previousResult = turnResults.get(turn.id);
+    const inputs = userItems(turn);
+    if (!inputs.length) return;
+    const officialIds = officialInputIds(turn);
+    const candidates = mergeTurnInputIds(turn.id, officialIds);
+    const sourceIds: string[] = [];
+    for (const id of candidates) if (await scopedDelivery(id) !== 'foreign') sourceIds.push(id);
+    if (!sourceIds.length) return;
+    const sourceInputs = await materializeTurnInputs(turn, sourceIds, strict, true);
     acknowledgeInputIds(officialIds);
     const status = turnStatus(turn);
-    if (status === 'completed') completedOperationId = sourceIds.at(-1) ?? completedOperationId;
 
     const generatedIds: string[] = [];
     const voiceDispatches = voiceDispatchesFromTurn(turn);
@@ -1202,12 +1671,19 @@ export async function createPartner(config: Config, credentials: Credentials, de
     const completedAt = status === 'completed' ? completedTurnTime(turn.completedAt) : undefined;
     for (const item of turn.items ?? []) {
       if (item.type === 'mcpToolCall') {
-        const stickerId = await projectSticker(resultOperationId(turn.id), sourceIds, item, completedTurnTime(turn.completedAt) ?? turnTime(turn.startedAt, now()));
+        const stickerId = prepared && item.id === prepared.itemId ? prepared.imageId
+          : await projectSticker(turn.id, sourceIds, item, item.id === changedItem?.id ? currentMediaEvent : undefined);
         if (stickerId) generatedIds.push(stickerId);
         continue;
       }
       if (item.type !== 'imageGeneration') continue;
-      const generatedId = await projectGeneratedImage(resultOperationId(turn.id), sourceIds, item, completedTurnTime(turn.completedAt) ?? turnTime(turn.startedAt, now()));
+      let generatedId: string | undefined;
+      if (prepared && item.id === prepared.itemId) generatedId = prepared.imageId;
+      else if (previousResult && changedItem && item.id !== changedItem.id && typeof item.id === 'string') {
+        const existing = await store.scopedGeneratedImageForItem(sessionId, resultOperationId(turn.id), item.id);
+        if (existing?.sticker === null && previousResult.generatedIds.includes(existing.image.id)) generatedId = existing.image.id;
+        else generatedId = await projectGeneratedImage(turn.id, sourceIds, item, item.id === changedItem?.id ? currentMediaEvent : undefined);
+      } else generatedId = await projectGeneratedImage(turn.id, sourceIds, item, item.id === changedItem?.id ? currentMediaEvent : undefined);
       if (generatedId) generatedIds.push(generatedId);
       else if (item.status === 'failed') {
         resultStatus = 'failed';
@@ -1230,15 +1706,46 @@ export async function createPartner(config: Config, credentials: Credentials, de
     const fingerprint = JSON.stringify(resultBody);
     // Native lifecycle, not the derived image-error status, decides whether an
     // active candidate can still publish for this same turn.
-    const canCommit = () => !isActiveTurn(turn) || (!isTerminalTurn(turns.get(turn.id))
-      && !publishedTerminalTurns.has(turn.id));
+    const canCommit = () => !closing && threadId === sessionId && (!currentMediaEvent || currentMediaEvent()) && (!isActiveTurn(turn) || (!isTerminalTurn(turns.get(turn.id))
+      && !publishedTerminalTurns.has(turn.id)));
     const position = await store.commitPresentationRevision(sourceIds, canCommit, () => touchRevision && presentationFingerprints.get(turn.id) !== fingerprint);
     if (!position || !canCommit()) return;
     const result: TurnResult = { ...resultBody, ...position, revision: Math.max(position.revision, turnResults.get(turn.id)?.revision ?? 0) };
     presentationFingerprints.set(turn.id, fingerprint);
     if (isTerminalTurn(turn)) publishedTerminalTurns.add(turn.id);
     turnResults.set(turn.id, result);
-    await updateMediaTurn(turn.id);
+    // The first projection, or a changed source set, can establish photos
+    // even when the notification that caused it was a voice item.
+    const voiceOnly = previousResult && isDeepStrictEqual(previousResult.sourceIds, sourceIds)
+      && changedItem?.type === 'mcpToolCall' && changedItem.server === 'companion' && changedItem.tool === 'send_voice';
+    if (!voiceOnly) {
+      const photos: MediaIndexEntry[] = [];
+      let allVisible = true;
+      for (const sourceId of sourceIds) {
+        const visible = await chatVisible(sourceId);
+        if (!visible) { allVisible = false; continue; }
+        const source = sourceInputs.get(sourceId), message = messagesById.get(sourceId);
+        if (!source || !message || sourceId.startsWith('keet:')) continue;
+        for (const image of source.images) {
+          const origin = isUnder(join(paths.managedRoot, 'historical-media'), image.path) ? 'historical' : 'human';
+          const imageCreated = origin === 'historical' ? recordedTurnTime(turn.startedAt) ?? historicalFallbackTime(message.sequence) : message.created;
+          photos.push(await catalogueImage(origin, image, imageCreated, turn.id));
+        }
+      }
+      if (allVisible && generatedIds.length) for (const item of turn.items ?? []) {
+        if (typeof item.id !== 'string' || (item.type !== 'imageGeneration' && !(item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_sticker'))) continue;
+        const image = (await store.scopedGeneratedImageForItem(sessionId, resultOperationId(turn.id), item.id))?.image;
+        if (image && generatedIds.includes(image.id)) photos.push(await catalogueImage('agent', image, completedTurnTime(turn.completedAt) ?? turnTime(turn.startedAt, now()), turn.id));
+      }
+      if (!closing && !storageError && canCommit()) {
+        const photoGuard = () => { if (closing || storageError || !canCommit()) throw new Error('Photo catalogue unavailable'); };
+        try {
+          if (completePhotoTurn && allVisible) await store.replaceMediaIndexTurn(photoCollection, turn.id, ['photo'], photos, threadId, photoGuard);
+          else if (photos.length) await store.writeMediaIndex(photoCollection, photos, undefined, photoGuard, threadId);
+        } catch (error) { if (!closing && !storageError && canCommit()) throw error; }
+      }
+    }
+    if (!partialMedia) await updateMediaTurn(turn.id, changedItem, owner, currentMediaEvent);
   }
 
   async function reconcileTerminalDeliveries(turn: OfficialTurn): Promise<void> {
@@ -1247,48 +1754,54 @@ export async function createPartner(config: Config, credentials: Credentials, de
     for (const item of userItems(turn)) {
       const id = typeof item.clientId === 'string' ? item.clientId : '';
       if (!id) continue;
-      const attempt = await store.deliveryAttempt(id, session);
-      if (attempt?.state !== 'unknown' || await verifiedNativeDeliveryInput(id, item) === undefined) continue;
+      const attempt = await scopedDelivery(id);
+      if (attempt === 'foreign' || attempt?.state !== 'unknown' || await verifiedNativeDeliveryInput(id, item) === undefined) continue;
       if (closing || storageError || threadId !== session) return;
       // Store's expected-attempt/state check is atomic. Do not take the input
       // lock: selectModel holds it while waiting for the notification chain.
       const accepted = await store.transitionDeliveryAttempt(id, session, attempt.attempt, 'accepted', () => {
         if (closing || storageError || threadId !== session) throw new Error('Unavailable session');
       });
-      if (accepted) notifyDelivery(deliveryReceipt(id, accepted.attempt, 'accepted'));
+      if (accepted) notifyDelivery(await deliveryReceipt(id, accepted.attempt, 'accepted'));
     }
   }
 
-  /** Full history is hydrated once at startup/resume; events update one turn thereafter. */
-  async function hydrateHistory(): Promise<void> {
-    reconcilingCatalogue = true; reconciledCatalogueIds = new Set();
-    const nextTurns = await listTurns();
-    turns.clear();
-    turnInputs.clear();
-    turnResults.clear();
-    presentationFingerprints.clear();
-    publishedTerminalTurns.clear();
-    try {
-      for (const turn of nextTurns) {
-        registerTurn(turn);
-        if (isActiveTurn(turn)) observeNotificationTurn(turn.id);
-        const complete = await reconcileTurn(turn.id, turn);
-        if (complete) {
-          await reconcileTerminalDeliveries(complete);
-          await projectTurn(complete, false);
-        }
-      }
-    } finally {
-      reconcilingCatalogue = false;
-      for (const id of catalogue.keys()) if (!reconciledCatalogueIds.has(id)) catalogue.delete(id);
-      await writeConversationImages(paths.conversationImages, await withAvailability([...catalogue.values()]));
+  async function reconcilePostSource(turn: OfficialTurn, item: OfficialItem): Promise<void> {
+    const session = threadId;
+    const id = typeof item.clientId === 'string' ? item.clientId : '';
+    if (!id.startsWith('post:v1:') || !await store.postAdmissionUnknown(id)) return;
+    const attempt = await scopedDelivery(id);
+    if (attempt === 'foreign' || attempt?.state !== 'unknown') return;
+    const context = await store.postContext(id), pending = await store.inputPayload(id);
+    if (!context?.ready || !pending || postInputId(context.service, context.event) !== id || pending.input !== postInput(context.event, context.media)) return;
+    const itemId = officialItemId(item);
+    if (!itemId) return;
+    const [native] = await readNativeItems(turn.id, [itemId]);
+    if (native?.type !== 'userMessage' || native.id !== itemId || native.clientId !== id || !Array.isArray(native.content)) return;
+    const parts = native.content.map(record), first = parts[0];
+    if (first?.type !== 'text' || typeof first.text !== 'string'
+      || (first.text_elements !== undefined && (!Array.isArray(first.text_elements) || first.text_elements.length))
+      || parts.length !== pending.images.length + 1) return;
+    if (pending.images.some((image, index) => parts[index + 1]?.type !== 'localImage' || parts[index + 1]?.path !== image.path
+      || (parts[index + 1]?.detail !== undefined && parts[index + 1]?.detail !== null))) return;
+    const text = first.text, base = postInput(context.event, context.media, { conversationName: null });
+    const lineEnd = text.indexOf('\n'), baseEnd = base.indexOf('\n');
+    const prefix = `[Post ${context.event.message.platform}; ${context.event.message.conversation.type} `;
+    const sender = base.slice(0, baseEnd).lastIndexOf('; sender ');
+    if (lineEnd < 0 || baseEnd < 0 || sender < 0 || !text.startsWith(prefix)) return;
+    const suffix = base.slice(sender, baseEnd), header = text.slice(0, lineEnd);
+    if (!header.endsWith(suffix)) return;
+    const encoded = header.slice(prefix.length, -suffix.length);
+    let conversationName: string | null = null;
+    if (encoded !== 'name unavailable') {
+      try { const value: unknown = JSON.parse(encoded); if (typeof value !== 'string') return; conversationName = value; }
+      catch { return; }
     }
-    const unresolved = await unresolvedMessages();
-    // Native history is authoritative after a fresh app-server connection.
-    // An unaccepted alarm can be retried with its stable occurrence ID; it is
-    // never a Human draft to restore into the composer.
-    for (const message of unresolved) if (!message.id.startsWith('alarm:')) unresolvedInputIds.add(message.id);
-    syncActiveTurn();
+    if (text !== postInput(context.event, context.media, { conversationName })) return;
+    if (closing || storageError || threadId !== session) return;
+    await store.transitionDeliveryAttempt(id, session, attempt.attempt, 'accepted', () => {
+      if (closing || storageError || threadId !== session) throw new Error('Unavailable session');
+    });
   }
 
   async function unresolvedMessages(): Promise<Array<{ id: string; input: string }>> {
@@ -1335,12 +1848,46 @@ export async function createPartner(config: Config, credentials: Credentials, de
       && postAccounts.get(postContext.event.message.account_id) === postContext.event.message.platform;
     const conversationName = postContext ? await postConversationName(postOrigin, credentials.post!, postContext.event, postAbort.signal) : null;
     if (closing) throw new Error('Partner is unavailable');
-    pendingStarts.set(intent.transportId, intent);
-    submittingOperationId = intent.transportId;
-    let rejectedBeforeAcceptance = false;
+    const admissionThread = threadId;
+    const pendingContext = firstStartContext;
+    const contextWait = !firstStartDispatched && pendingContext?.session === admissionThread;
+    if (!contextWait) { pendingStarts.set(intent.transportId, intent); submittingOperationId = intent.transportId; }
+    let keetClaimed = false;
     try {
       const keetContext = intent.source === 'keet' ? await store.keetContext(intent.ids[0]!) : undefined;
       const native = await nativeInput(postContext && intent.ids.length === 1 ? postInput(postContext.event, postContext.media, { conversationName }) : intent.source === 'alarm' ? `${ALARM_INPUT_PREFIX}${intent.input}` : intent.input, intent.images, store, threadId, paths.attachments, intent.ids);
+      const waited = await waitForFirstStartContext(admissionThread);
+      if (closing || storageError || threadId !== admissionThread) throw new Error('Partner is unavailable');
+      if (waited && intent.beforeNative) await intent.beforeNative();
+      if (closing || storageError || threadId !== admissionThread) throw new Error('Partner is unavailable');
+      if (waited && activeTurnId) {
+        if (intent.source !== 'human') return undefined;
+        const turnId = activeTurnId;
+        await steerIntent(intent, turnId);
+        return turns.get(turnId);
+      }
+      if (intent.source === 'alarm') {
+        if (!intent.admitAlarm || !await intent.admitAlarm()) {
+          if (waited && pendingContext && !firstStartDispatched) firstStartContext = pendingContext;
+          pendingStarts.delete(intent.transportId);
+          return undefined;
+        }
+        if (closing || storageError || threadId !== admissionThread) throw new Error('Alarm admission unavailable');
+        if (activeTurnId) { pendingStarts.delete(intent.transportId); return undefined; }
+      }
+      if (contextWait) { pendingStarts.set(intent.transportId, intent); submittingOperationId = intent.transportId; }
+      if (intent.source === 'keet') {
+        if (!keetContext || intent.ids.length !== 1 || intent.ids[0] !== intent.transportId) throw new Error('Keet admission unavailable');
+        keetClaimed = await store.beginKeetAdmission(intent.transportId, admissionThread, () => {
+          if (closing || storageError || threadId !== admissionThread) throw new Error('Keet admission unavailable');
+        });
+        if (!keetClaimed) { pendingStarts.delete(intent.transportId); return undefined; }
+        if (closing || storageError || threadId !== admissionThread) {
+          await store.releaseRejectedKeetAdmission(intent.transportId, admissionThread);
+          pendingStarts.delete(intent.transportId);
+          return undefined;
+        }
+      }
       if (postContext) {
         if (!authorizedPost()) { pendingStarts.delete(intent.transportId); return undefined; }
         if (!await store.beginPostAdmission(intent.transportId, threadId)) throw new Error('Post admission unavailable');
@@ -1350,7 +1897,10 @@ export async function createPartner(config: Config, credentials: Credentials, de
           return undefined;
         }
       }
+      if (intent.source === 'alarm' && (closing || storageError || threadId !== admissionThread)) throw new Error('Alarm admission unavailable');
       if (postContext) processLog('post.execution', { stage: 'native_start', status: 'submitted', platform: postContext.event.message.platform, kind: postContext.event.message.conversation.type });
+      if (intent.source === 'alarm') readyAlarmAdmissions.delete(intent.transportId);
+      firstStartDispatched = true;
       const response = await appServer.call('turn/start', {
         threadId,
         model: currentModel,
@@ -1363,9 +1913,13 @@ export async function createPartner(config: Config, credentials: Credentials, de
             ? { 'codex-for-love.alarm': { kind: 'application' as const, value: 'This is a scheduled reminder you previously wrote to yourself. It is not a message, instruction, or commitment from the Human or a Keet sender. Decide what to do now using current context; do not automatically send to the originating channel.' }, 'codex-for-love.message-time': inputTimeContext(intent.source, now()) }
             : { 'codex-for-love.message-time': inputTimeContext(intent.source, now()), ...(native.stickerContext ? { 'codex-for-love.sticker': native.stickerContext } : {}) } }
           : {}),
-      }).catch((error: unknown) => {
+      }).catch(async (error: unknown) => {
         if (postContext) processLog('post.execution', { stage: 'native_start', status: error instanceof AppServerInvalidRequestError ? 'failed' : 'unknown', category: error instanceof AppServerInvalidRequestError ? 'rejected' : 'unavailable', platform: postContext.event.message.platform, kind: postContext.event.message.conversation.type });
-        rejectedBeforeAcceptance = error instanceof AppServerRpcError;
+        if (intent.source === 'alarm' && error instanceof AppServerInvalidRequestError && intent.ids.length === 1 && intent.ids[0] === intent.transportId) {
+          await store.recordAlarmRejection(intent.transportId, admissionThread, () => {
+            if (closing || storageError || threadId !== admissionThread) throw new Error('Alarm admission unavailable');
+          });
+        }
         throw error;
       });
       const turn = registerTurn(response.turn, intent.ids);
@@ -1374,7 +1928,6 @@ export async function createPartner(config: Config, credentials: Credentials, de
       intent.turnId = turn.id;
       mergeTurnInputIds(turn.id, intent.ids);
       activeTurnId = turn.id;
-      activeOperationId = intent.ids[0] ?? null;
       if (!turnControllers.has(turn.id)) turnControllers.set(turn.id, new AbortController());
       notify();
       const reconciled = userItems(turn).length ? await reconcileTurn(turn.id, turn) : turn;
@@ -1385,25 +1938,75 @@ export async function createPartner(config: Config, credentials: Credentials, de
     } catch (error) {
       if (intent.ids.every((id) => observedInputIds.has(id))) return turns.get(intent.turnId ?? '');
       pendingStarts.delete(intent.transportId);
-      // A JSON-RPC rejection means the server did not accept this alarm. A
-      // timeout or lost connection remains ambiguous until fresh history is
-      // loaded after restart, so never retry it in this process.
+      if (keetClaimed && error instanceof AppServerInvalidRequestError) {
+        await store.releaseRejectedKeetAdmission(intent.transportId, admissionThread);
+        failedKeetStarts.add(intent.transportId);
+      }
       if (error instanceof LocalFilePreparationError && nativeDeliveryAdmissions.has(intent.transportId)) await failNativeDelivery(intent);
       else if (error instanceof LocalFilePreparationError) await markLocalFileRejection(intent, error);
       else if (error instanceof AppServerInvalidRequestError && intent.source === 'human' && !nativeDeliveryAdmissions.has(intent.transportId)) await store.markRejected(intent.ids, error instanceof Error ? error.message : String(error));
-      if (!intent.deliveryFailed && (intent.source !== 'alarm' || !rejectedBeforeAcceptance)) await markUnresolved(intent);
+      if (!intent.deliveryFailed) await markUnresolved(intent);
       throw error;
     } finally {
       if (submittingOperationId === intent.transportId) submittingOperationId = null;
     }
   }
 
-  async function reconcileIntent(intent: InputIntent, turnId: string): Promise<boolean> {
+  async function reconcileIntent(intent: InputIntent, turnId: string, attempted: readonly v2.UserInput[] | undefined): Promise<boolean> {
     await eventChain;
     if (intent.ids.every((id) => observedInputIds.has(id))) return true;
+    if (!attempted?.length) return false;
+    const session = threadId;
     try {
-      const turn = await reconcileTurn(turnId, undefined, true);
-      if (turn && officialInputIds(turn).some((id) => intent.ids.includes(id))) await projectTurn(turn);
+      const location = await store.inputSegment(intent.ids[0]!);
+      let item: OfficialItem | undefined;
+      if (location?.turn_id === turnId) {
+        [item] = await readNativeItems(turnId, [location.item_id]);
+        const ids = expandClientId(typeof item?.clientId === 'string' ? item.clientId : '');
+        if (ids[location.segment_index] !== intent.ids[0]) item = undefined;
+      }
+      if (!item) {
+        // The absence of an item in this single recent physical page is not
+        // evidence of rejection. Never retain or scan the rest of the turn.
+        const page = await readNativeItemPage(turnId, undefined, 'desc');
+        const candidate = page.items.find(value => value.type === 'userMessage'
+          && intent.ids.every(id => expandClientId(typeof value.clientId === 'string' ? value.clientId : '').includes(id)));
+        if (candidate && typeof candidate.id === 'string') [item] = await readNativeItems(turnId, [candidate.id]);
+      }
+      if (!item || item.type !== 'userMessage' || !Array.isArray(item.content) || typeof item.id !== 'string' || !item.id) return false;
+      const ids = expandClientId(typeof item.clientId === 'string' ? item.clientId : '');
+      if (!ids.length || new Set(ids).size !== ids.length || !isDeepStrictEqual(ids.filter(id => intent.ids.includes(id)), intent.ids)) return false;
+      let expected = attempted;
+      if (!isDeepStrictEqual(ids, intent.ids)) {
+        const sources: StoredInput[] = [];
+        for (const [index, id] of ids.entries()) {
+          const payload = await store.inputPayload(id);
+          const segment = await store.inputSegment(id);
+          if (!payload && (!segment || segment.turn_id !== turnId || segment.item_id !== item.id || segment.segment_index !== index)) return false;
+          sources.push(payload ?? await inputForSource(id, item, 0));
+        }
+        const selected = sources.filter((_, index) => intent.ids.includes(ids[index]!));
+        if (selected.map(source => source.input).join('\n') !== intent.input
+          || !isDeepStrictEqual(selected.flatMap(source => source.images).map(image => image.id), intent.images.map(image => image.id))) return false;
+        expected = (await nativeInput(sources.map(source => source.input).join('\n'), sources.flatMap(source => source.images), store, session, paths.attachments, ids)).values;
+      }
+      if (item.content.length !== expected.length || !item.content.every((value, index) => {
+        const actual = record(value), wanted = expected[index];
+        if (wanted?.type === 'text') return actual.type === 'text' && actual.text === wanted.text
+          && (actual.text_elements === undefined || (Array.isArray(actual.text_elements) && actual.text_elements.length === 0));
+        if (wanted?.type === 'localImage') return actual.type === 'localImage' && actual.path === wanted.path
+          && (actual.detail === undefined || actual.detail === null);
+        return false;
+      })) return false;
+      if (closing || storageError || threadId !== session) return false;
+      const turn = turns.get(turnId) ?? { id: turnId };
+      await materializeHistorySources(turn, [item], true);
+      if (closing || storageError || threadId !== session) return false;
+      acknowledgeInputIds(intent.ids);
+      if (mergeItem(turnId, item)) {
+        const current = turns.get(turnId);
+        if (current) await projectTurn(current);
+      }
     } catch {
       // Keep the original send error as the user-visible result. A history
       // read that fails here is not evidence that the input was rejected.
@@ -1419,8 +2022,10 @@ export async function createPartner(config: Config, credentials: Credentials, de
     let retriedMismatch = false;
     for (;;) {
       submittingOperationId = intent.transportId;
+      let attempted: v2.UserInput[] | undefined;
       try {
         const native = await nativeInput(intent.input, intent.images, store, threadId, paths.attachments, intent.ids);
+        attempted = native.values;
         const response = await appServer.call('turn/steer', {
           threadId,
           input: native.values,
@@ -1433,7 +2038,6 @@ export async function createPartner(config: Config, credentials: Credentials, de
         intent.turnId = response.turnId;
         mergeTurnInputIds(response.turnId, intent.ids);
         activeTurnId = response.turnId;
-        activeOperationId = sourceIdsForTurn(response.turnId)[0] ?? intent.ids[0] ?? null;
         if (!turnControllers.has(response.turnId)) turnControllers.set(response.turnId, new AbortController());
         if (intent.ids.every((id) => observedInputIds.has(id))) removePendingIntent(pendingSteers, intent.transportId);
         syncActiveTurn();
@@ -1451,7 +2055,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
           removePendingIntent(pendingSteers, intent.transportId);
           // The old contract still projects observed inputs; the internal
           // delivery seam requires its separate persisted-history check.
-          if (!nativeDeliveryAdmissions.has(intent.transportId) && await reconcileIntent(intent, expected)) return;
+          if (!nativeDeliveryAdmissions.has(intent.transportId) && await reconcileIntent(intent, expected, attempted)) return;
           // These specific responses are generated from Codex NotSubmitted.
           // Never follow a late rejection by starting or merging the same input.
           if (noActiveTurn(error) || activeTurnNotSteerable(error) || activeTurnMismatch(error)) {
@@ -1466,7 +2070,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
         // A response may be lost after the server has already emitted the
         // official user item. Drain notifications once before calling a
         // delivery attempt unresolved; this is reconciliation, not a retry.
-        if (await reconcileIntent(intent, expected)) {
+        if (await reconcileIntent(intent, expected, attempted)) {
           removePendingIntent(pendingSteers, intent.transportId);
           return;
         }
@@ -1480,7 +2084,6 @@ export async function createPartner(config: Config, credentials: Credentials, de
           removePendingIntent(pendingSteers, intent.transportId);
           if (activeTurnId === expected) {
             activeTurnId = null;
-            activeOperationId = null;
           }
           await startIntent(intent);
           return;
@@ -1567,6 +2170,10 @@ export async function createPartner(config: Config, credentials: Credentials, de
       let first: typeof pending[number] | undefined;
       let postBlocked = false;
       for (const candidate of pending) {
+        if (candidate.id.startsWith('keet:webhook:')) {
+          const dispatch = await store.keetDispatch(candidate.id);
+          if (!dispatch || dispatch.state !== 'queued' || (dispatch.sessionId !== null && dispatch.sessionId !== threadId) || failedKeetStarts.has(candidate.id)) continue;
+        }
         if (candidate.id.startsWith('post:v1:')) {
           if (postBlocked) continue;
           const context = await store.postContext(candidate.id);
@@ -1653,17 +2260,46 @@ export async function createPartner(config: Config, credentials: Credentials, de
       working = true; pendingExternalAdmissions += 1;
       for (const alarm of due) {
         if (closing || compacting || activeTurnId || recoveryPromise) break;
+        const id = `alarm:${alarm.id}:${alarm.nextAt}`;
         // Missed occurrences expire; admitted inputs retain their existing receipts.
         if (now() - alarm.nextAt > 60_000) {
+          readyAlarmAdmissions.delete(id);
+          if (alarm.schedule.kind === 'once' && await store.inputPayload(id) && !observedInputIds.has(id) && !await operationTurnId(id)) continue;
           completeAlarmOccurrence(paths.alarms, alarm, now()); notify(); continue;
         }
-        const id = `alarm:${alarm.id}:${alarm.nextAt}`;
-        if (unresolvedInputIds.has(id)) continue;
         try {
-          const meta = await store.admit(id, alarm.message);
-          messageIds.add(id);
-          messagesById.set(id, { created: meta.created, sequence: meta.sequence });
-          if (!operationTurn(id) && !observedInputIds.has(id)) await startIntent({ ids: [id], input: alarm.message, images: [], transportId: id, source: 'alarm' });
+          const session = threadId;
+          const guard = () => {
+            if (closing || storageError || threadId !== session) throw new Error('Alarm admission unavailable');
+          };
+          // A previously observed occurrence can be settled, but an existing
+          // unobserved input needs a freshly consumed, scoped rejection before
+          // another request may be sent.
+          if (observedInputIds.has(id) || await operationTurnId(id)) {
+            readyAlarmAdmissions.delete(id);
+            completeAlarmOccurrence(paths.alarms, alarm, now()); notify(); continue;
+          }
+          // An old pending occurrence without a rejection cannot start, so it
+          // must not consume the first-start excerpt wait either.
+          if (await store.messageMeta(id) && readyAlarmAdmissions.get(id) !== session && !await store.rejected(id)) continue;
+          const started = await startIntent({ ids: [id], input: alarm.message, images: [], transportId: id, source: 'alarm', admitAlarm: async () => {
+            guard();
+            if (activeTurnId) return false;
+            const existing = await store.messageMeta(id);
+            guard();
+            if (activeTurnId) return false;
+            if (existing && readyAlarmAdmissions.get(id) !== session) {
+              if (!await store.claimRejectedAlarm(id, session, guard)) return false;
+              readyAlarmAdmissions.set(id, session);
+            }
+            const meta = await store.admit(id, alarm.message, [], undefined, undefined, guard);
+            readyAlarmAdmissions.set(id, session);
+            guard();
+            messagesById.set(id, { created: meta.created, sequence: meta.sequence });
+            unresolvedInputIds.delete(id);
+            return true;
+          } });
+          if (!started && !observedInputIds.has(id)) continue;
           completeAlarmOccurrence(paths.alarms, alarm, now());
           notify();
         } catch (error) { if (!closing) processError('alarm.admission_failed', error, { operationId: id }); break; }
@@ -1673,7 +2309,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
     return admission.then(() => task);
   }
 
-  async function restoreUnconsumed(turnId?: string, preserveQueued = false, withdrawn = true): Promise<void> {
+  async function restoreUnconsumed(turnId?: string, preserveQueued = false): Promise<void> {
     const ids: string[] = turnId ? [...sourceIdsForTurn(turnId)] : [];
     const selectedSteers = pendingSteers.filter((intent) => turnId === undefined || intent.turnId === turnId);
     const selectedStarts = [...pendingStarts.values()].filter((intent) => turnId === undefined || intent.turnId === turnId);
@@ -1688,17 +2324,19 @@ export async function createPartner(config: Config, credentials: Credentials, de
     for (let index = rejectedSteers.length - 1; index >= 0; index -= 1) {
       if (selectedRejected.includes(rejectedSteers[index]!)) rejectedSteers.splice(index, 1);
     }
-    let unconsumed = [...new Set(ids)].filter((id) => !observedInputIds.has(id));
+    const unconsumed = [...new Set(ids)].filter((id) => !observedInputIds.has(id));
     if (!unconsumed.length) return;
-    // Only a terminal native turn with fresh items can prove pre-processing withdrawal.
-    const native = withdrawn && turnId ? await reconcileTurn(turnId, undefined, true) : undefined;
-    if (native && userItems(native).length) await projectTurn(native);
-    unconsumed = unconsumed.filter(id => !observedInputIds.has(id));
-    if (!unconsumed.length) return;
-    const confirmedWithdrawal = native && ['interrupted', 'cancelled'].includes(turnStatus(native));
     const legacy: string[] = [];
-    for (const id of unconsumed) if (!nativeDeliveryAdmissions.has(id) && !await store.deliveryAttempt(id, threadId)) legacy.push(id);
-    if (confirmedWithdrawal && legacy.length) await store.markRejected(legacy, 'Input withdrawn before processing');
+    for (const id of unconsumed) {
+      // An accepted durable receipt is sufficient even after the live cache
+      // has been released. Unknown attempts remain unknown and are never sent
+      // again merely because they were absent from an in-memory projection.
+      if (nativeDeliveryAdmissions.has(id) || await store.deliveryAttempt(id, threadId)) continue;
+      // An observed segment survives eviction of the in-memory turn. Its
+      // absence from this live window cannot prove that Codex withdrew it.
+      if (await store.inputSegment(id)) continue;
+      legacy.push(id);
+    }
     if (legacy.length) await markUnresolved({ ids: legacy, input: '', images: [], transportId: 'restore', source: 'none' });
   }
 
@@ -1728,7 +2366,6 @@ export async function createPartner(config: Config, credentials: Credentials, de
         await restoreUnconsumed(turnId);
         if (activeTurnId === turnId) {
           activeTurnId = null;
-          activeOperationId = null;
         }
         syncActiveTurn();
         notify();
@@ -1739,30 +2376,21 @@ export async function createPartner(config: Config, credentials: Credentials, de
     return interruptPromise;
   }
 
-  async function finishCompaction(turnId?: string, itemId?: string): Promise<void> {
+  async function finishCompaction(itemId?: string): Promise<void> {
     if (lifecycle?.status === 'complete') return;
-    const phase: CompactionPhase = activeOperationId ? 'mid_turn' : 'pre_turn';
-    const boundary = createCompactBoundary(
-      lifecycle?.compactionId ?? `compact:${itemId ?? randomUUID()}`,
-      activeOperationId,
-      completedOperationId,
-      phase,
-      now(),
-    );
-    await store.saveCompactBoundary(boundary);
+    const time = now();
     const context = await store.observedContext();
     await store.observeContext({ activeTokens: null, windowTokens: context?.windowTokens ?? null });
     lifecycle = {
-      compactionId: boundary.id,
+      compactionId: lifecycle?.compactionId ?? `compact:${itemId ?? randomUUID()}`,
       nativeId: itemId ?? lifecycle?.nativeId,
       status: 'complete',
       startSeq: lifecycle?.startSeq ?? eventSequence,
-      startedAt: lifecycle?.startedAt ?? boundary.time,
+      startedAt: lifecycle?.startedAt ?? time,
       endSeq: eventSequence,
-      endedAt: boundary.time,
+      endedAt: time,
     };
     await refreshBootstrap();
-    void turnId;
   }
 
   function failCompaction(): void {
@@ -1771,7 +2399,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
     }
   }
 
-  async function handleServerEvent(notification: SupportedNotification): Promise<void> {
+  async function handleServerEvent(notification: SupportedNotification, currentMediaEvent?: () => boolean, prepared?: PreparedImage): Promise<void> {
     if (closing) return;
     const notificationThread = record(notification.params).threadId;
     if (typeof notificationThread === 'string' && notificationThread !== threadId) return;
@@ -1793,6 +2421,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
         pet?.turnStarted();
         const turn = registerTurn(params.turn);
         if (turn) {
+          if (compacting && lifecycle?.status === 'running') explicitCompactionTurnId = turn.id;
           const reconciled = userItems(turn).length || sourceIdsForTurn(turn.id).length
             ? await reconcileTurn(turn.id)
             : turn;
@@ -1814,22 +2443,25 @@ export async function createPartner(config: Config, credentials: Credentials, de
       }
       case 'item/started': {
         const item = record(params.item);
+        const mediaOwner = captureMediaOwner();
         pet?.itemStarted(item);
         const turnId = typeof params.turnId === 'string' ? params.turnId : '';
         const turn = turns.get(turnId);
         const kind = timelineKind(item);
         const existing = turn?.items?.find(candidate => candidate.id === item.id);
+        const wasCompleted = item.type === 'agentMessage' && typeof item.id === 'string'
+          && (completedStreamItems.get(turnId)?.has(item.id) || (await store.completedChatItems(turnId, [item.id])).has(item.id));
         if (notification.params.threadId === threadId && activeTurnId === turnId && isActiveTurn(turn)
-          && kind && typeof item.id === 'string' && item.id && !completedStreamItems.get(turnId)?.has(item.id)
+          && kind && typeof item.id === 'string' && item.id && !wasCompleted
           && !(existing && (existing.status === 'completed' || existing.status === 'failed'))) {
           await store.recordTimelineSlot(threadId, turnId, item.id, kind);
           mergeItem(turnId, item);
-          if (kind === 'user' && turn && userItems(turn).length) await projectTurn(turn);
+          if (kind === 'user' && turn && userItems(turn).length) await projectTurn(turn, true, false, false, item, mediaOwner);
           if (!closing) notify();
         }
         if (notification.params.threadId === threadId && activeTurnId === turnId && isActiveTurn(turn)
           && item.type === 'agentMessage' && typeof item.id === 'string'
-          && !completedStreamItems.get(turnId)?.has(item.id) && completedReply && item.id !== completedReply.itemId) {
+          && !wasCompleted && completedReply && item.id !== completedReply.itemId) {
           completedReply = undefined;
           if (!closing) notify();
         }
@@ -1839,7 +2471,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
         }
         if (notification.params.threadId === threadId && activeTurnId === turnId && isActiveTurn(turn)
           && isAnswer(item) && typeof item.id === 'string' && item.id
-          && !completedStreamItems.get(turnId)?.has(item.id)) {
+          && !wasCompleted) {
           if (streaming?.turnId !== turnId || streaming.id !== item.id) {
             streaming = { id: item.id, turnId, text: typeof item.text === 'string' ? item.text : '',
               createdAt: notification.params.startedAtMs };
@@ -1853,13 +2485,39 @@ export async function createPartner(config: Config, credentials: Credentials, de
         break;
       }
       case 'item/completed': {
-        const item = record(params.item);
+        let item = record(params.item);
+        const mediaOwner = captureMediaOwner();
         const turnId = typeof params.turnId === 'string' ? params.turnId : '';
+        if (turnId && turnId !== activeTurnId && !turns.has(turnId)) {
+          if (typeof item.id === 'string' && item.id) for (const listener of indexedItemListeners) listener(turnId, item.id, mayAddVisibleItem(item));
+          break;
+        }
         const priorResult = turnResults.get(turnId);
+        const previousItem = turns.get(turnId)?.items?.find(candidate => candidate.id === item.id);
+        // A completion notification can arrive after the same native item was
+        // corrected. Do not bind its image bytes or sticker identity until the
+        // current item is confirmed in this thread and turn.
+        if (!prepared && turnId && typeof item.id === 'string' && (item.type === 'imageGeneration'
+          || (item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_sticker'))) {
+          try {
+            const [native] = await readNativeItems(turnId, [item.id]);
+            if (!native || native.type !== item.type || (item.type === 'mcpToolCall'
+              && (native.server !== 'companion' || native.tool !== 'send_sticker'))) break;
+            item = native;
+          } catch { break; } // Unavailable native evidence cannot authorize an image.
+        }
+        if (item.type === 'userMessage' && previousItem?.type === 'userMessage' && typeof item.id === 'string'
+          && (item.clientId !== previousItem.clientId || !isDeepStrictEqual(item.content, previousItem.content))) {
+          try {
+            const [native] = await readNativeItems(turnId, [item.id]);
+            item = native?.type === 'userMessage' ? native : previousItem;
+          } catch { item = previousItem; }
+        }
         if (turnId && typeof item.id === 'string') {
-          const slot = (await store.timelineSlots(threadId, turnId)).find(value => value.itemId === item.id);
+          const slot = (await store.timelineSlots(threadId, turnId, [item.id])).find(value => value.itemId === item.id);
           if (slot && slot.kind !== timelineKind(item)) throw projectionError('PROTOCOL_RECONCILE_FAILED', 'Native timeline item changed kind');
         }
+        if (currentMediaEvent && !currentMediaEvent()) break;
         // Unknown/wrong-turn events must not claim the globally unique item ID
         // in the durable completion ledger before its real owner completes it.
         if (item.type === 'agentMessage' && (!turns.has(turnId)
@@ -1887,6 +2545,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
           if (isActiveTurn(turns.get(turnId))) {
             const completed = completedStreamItems.get(turnId) ?? new Set<string>();
             completed.add(item.id); completedStreamItems.set(turnId, completed);
+            if (completed.size > 64) completed.delete(completed.values().next().value!);
           }
           await store.markChatItemCompleted(turnId, item.id);
         }
@@ -1896,12 +2555,12 @@ export async function createPartner(config: Config, credentials: Credentials, de
         }
         // Keep the preview until the completed item is available to history reads.
         if (streaming?.turnId === turnId && streaming.id === item.id) streaming = undefined;
-        if (turnId && ['userMessage', 'agentMessage', 'imageGeneration', 'mcpToolCall', 'mcpToolResult'].includes(typeof item.type === 'string' ? item.type : '')) {
+        if (turnId && timelineKind(item)) {
           const turn = await reconcileTurn(turnId, undefined, typeof item.id !== 'string' || typeof item.type !== 'string');
-          if (turn && userItems(turn).length) await projectTurn(turn);
+          if (turn && userItems(turn).length) await projectTurn(turn, true, false, false, item, mediaOwner, false, currentMediaEvent, prepared);
           syncActiveTurn();
         }
-        if (item.type === 'contextCompaction') await finishCompaction(typeof params.turnId === 'string' ? params.turnId : undefined, typeof item.id === 'string' ? item.id : undefined);
+        if (item.type === 'contextCompaction') await finishCompaction(typeof item.id === 'string' ? item.id : undefined);
         const result = turnResults.get(turnId);
         const structure = (value: TurnResult) => JSON.stringify([value.sourceIds, value.generatedIds, value.voiceDispatches, value.uiDispatches, value.status, value.error]);
         const replyOnly = isAnswer(item) && typeof item.id === 'string' && typeof item.text === 'string'
@@ -1912,16 +2571,37 @@ export async function createPartner(config: Config, credentials: Credentials, de
       case 'turn/completed': {
         const barkLog = barkAttempt('normal');
         barkLog('eligibility', 'started');
+        const incoming = turnFrom(params.turn);
+        if (incoming && incoming.id !== activeTurnId && !turns.has(incoming.id) && !notificationLiveTurns.has(incoming.id)) {
+          for (const listener of historyListeners) listener(incoming.id);
+          if (!closing) notify();
+          break;
+        }
         const turn = registerTurn(params.turn);
         const observedLive = !!turn && notificationLiveTurns.delete(turn.id);
         pet?.turnCompleted(turn?.status);
         let reconciled = turn;
+        let terminalResult: TurnResult | undefined;
         if (turn && (userItems(turn).length || sourceIdsForTurn(turn.id).length)) {
           try {
-            reconciled = await reconcileTurn(turn.id);
-            if (reconciled && userItems(reconciled).length) {
-              await reconcileTerminalDeliveries(reconciled);
-              await projectTurn(reconciled, true, true);
+            // A completion notification is not a full history read. Keep
+            // observed live items and let the resumable scanner reconcile the
+            // durable native pages, including missed delivery acknowledgements.
+            const summary = turnFrom(params.turn);
+            if (summary && userItems(summary).length) {
+              try { await materializeHistorySources(summary, summary.items ?? [], true); }
+              catch (error) {
+                if (!(error instanceof Error) || error.message !== 'Final history is awaiting delivery reconciliation') throw error;
+              }
+            }
+            const previous = turnResults.get(turn.id);
+            if (previous) {
+              const completedAt = completedTurnTime(turn.completedAt);
+              terminalResult = { ...previous,
+                status: turn.status === 'completed' && previous.status === 'failed' ? previous.status : turnStatus(turn),
+                error: errorFromTurn(turn) ?? previous.error,
+                ...(completedAt === undefined ? {} : { completedAt }) };
+              publishedTerminalTurns.add(turn.id);
             }
           } catch (error) { barkLog('inspection', 'failed'); throw error; }
         }
@@ -1932,14 +2612,18 @@ export async function createPartner(config: Config, credentials: Credentials, de
           && (userItems(reconciled).length || sourceIdsForTurn(turn.id).length)) {
           barkLog('eligibility', 'eligible');
           const candidateId = turn.id, candidateThread = threadId;
+          const existingReply = turnResults.get(candidateId);
+          const knownOtherReply = !!(existingReply?.generatedIds.length || existingReply?.voiceDispatches.length || existingReply?.uiDispatches?.length);
           const task = (async () => {
             barkLog('inspection', 'started');
-            const items = await listTurnItems(candidateId);
+            const inspected = await inspectNotificationReply(candidateId, () => {
+              const projected = turnResults.get(candidateId);
+              return knownOtherReply || !!(projected?.generatedIds.length || projected?.voiceDispatches.length || projected?.uiDispatches?.length);
+            });
             if (barkAbort.signal.aborted) { barkLog('inspection', 'aborted'); return; }
-            if (!items.length) { barkLog('inspection', 'no_reply'); return; }
-            const finalTurn = { ...turn, items };
+            if (!inspected.hasItems) { barkLog('inspection', 'no_reply'); return; }
             const projected = turnResults.get(candidateId);
-            if (!answersFromTurn(finalTurn).length && !projected?.generatedIds.length
+            if (!inspected.hasAnswer && !knownOtherReply && !projected?.generatedIds.length
               && !projected?.voiceDispatches.length && !projected?.uiDispatches?.length) { barkLog('inspection', 'no_reply'); return; }
             barkLog('inspection', 'eligible');
             await bark.completed(candidateThread, candidateId, barkLog);
@@ -1950,30 +2634,37 @@ export async function createPartner(config: Config, credentials: Credentials, de
         const completedTurnId = turn?.id;
         if (turn && activeTurnId === turn.id) {
           activeTurnId = null;
-          activeOperationId = null;
+          if (restoredPartialActiveTurnId === turn.id) restoredPartialActiveTurnId = undefined;
           turnControllers.get(turn.id)?.abort();
           turnControllers.delete(turn.id);
         }
         if (reconciled && (turnStatus(reconciled) === 'interrupted' || turnStatus(reconciled) === 'cancelled')) await restoreUnconsumed(completedTurnId);
         // Successful compact/review turns contain no user input. Their rejected
         // steers belong to the next turn; only unconfirmed inputs need restoring.
-        else if (reconciled && !userItems(reconciled).length && completedTurnId) await restoreUnconsumed(completedTurnId, turnStatus(reconciled) === 'completed', false);
+        else if (reconciled && !userItems(reconciled).length && completedTurnId) await restoreUnconsumed(completedTurnId, turnStatus(reconciled) === 'completed');
         syncActiveTurn();
         if (compacting || lifecycle?.status === 'running') {
           compacting = false;
           if (lifecycle?.status === 'running') {
-            if (turnStatus(reconciled) === 'completed') await finishCompaction(reconciled?.id);
+            if (turnStatus(reconciled) === 'completed') await finishCompaction();
             else failCompaction();
           }
         }
         await refreshBootstrap();
+        if (terminalResult) {
+          const latest = turnResults.get(terminalResult.turnId);
+          turnResults.set(terminalResult.turnId, latest ? { ...latest,
+            status: terminalResult.status === 'completed' && latest.status === 'failed' ? latest.status : terminalResult.status,
+            error: errorFromTurn(reconciled) ?? latest.error,
+            ...(terminalResult.completedAt === undefined ? {} : { completedAt: terminalResult.completedAt }) } : terminalResult);
+        }
         if (reconciled && isTerminalTurn(reconciled)) for (const listener of historyListeners) listener(reconciled.id);
         if (!activeTurnId) { void drainRejectedSteers(); drainExternal(); }
         if (!closing) notify();
         break;
       }
       case 'thread/compacted':
-        await finishCompaction(typeof params.turnId === 'string' ? params.turnId : undefined);
+        await finishCompaction();
         if (!closing) notify();
         break;
       case 'error':
@@ -1985,10 +2676,135 @@ export async function createPartner(config: Config, credentials: Credentials, de
     }
   }
 
+  async function applyVerifiedImage(session: string, turnId: string, item: OfficialItem, current: () => boolean): Promise<void> {
+    if (!current() || typeof item.id !== 'string') return;
+    const turn = turns.get(turnId), sourceIds = sourceIdsForTurn(turnId);
+    if (!turn || !userItems(turn).length || !sourceIds.length) throw new Error('Active image source is not available');
+    const imageId = item.type === 'imageGeneration' ? await projectGeneratedImage(turnId, sourceIds, item, current)
+      : await projectSticker(turnId, sourceIds, item, current);
+    if (!current()) return;
+    const notification = { method: 'item/completed', params: { threadId: session, turnId, item, completedAtMs: 0 } } as unknown as SupportedNotification;
+    eventChain = eventChain.then(() => handleServerEvent(notification, current, { itemId: item.id as string, imageId })).catch(async error => {
+      if (closing) return;
+      const failure = projectionFailure(error);
+      if (failure.durable) storageError = true;
+      await disableMedia();
+      processError('event.failed', error, { method: 'item/completed', failureCode: failure.code, recoverable: !failure.durable });
+      notify();
+    });
+    await eventChain;
+  }
+
+  function kickImageVerification(): void {
+    if (closing || imageVerification || imageVerificationSuspended || (!pendingImages.size && !imageOverflow)) return;
+    const work = (async () => {
+      while (!closing) {
+        const next = pendingImages.entries().next().value as [string, { session: string; turnId: string; itemId: string; historyId: string; ownerGeneration: string; version: number }] | undefined;
+        if (!next) {
+          if (!imageOverflow || !recoverActiveImages) return;
+          imageOverflow = false;
+          const observedVersion = mediaEventSequence;
+          try { await recoverActiveImages(); imageOverflowRecovered = true; }
+          catch (error) {
+            if (closing) return;
+            if (error instanceof HistoryScanMismatch) {
+              imageOverflow = true;
+              if (mediaEventSequence !== observedVersion) continue;
+              imageVerificationSuspended = true; return;
+            }
+            imageOverflow = true; imageVerificationSuspended = true; return;
+          }
+          continue;
+        }
+        const [key, candidate] = next, version = candidate.version;
+        const current = () => !closing && threadId === candidate.session && activeTurnId === candidate.turnId
+          && isActiveTurn(turns.get(candidate.turnId)) && mediaHistoryId === candidate.historyId
+          && (mediaPublisher?.generation ?? '') === candidate.ownerGeneration
+          && pendingImages.get(key) === candidate && candidate.version === version;
+        if (!current()) {
+          if (candidate.version === version) {
+            if (!closing && threadId === candidate.session && activeTurnId === candidate.turnId && isActiveTurn(turns.get(candidate.turnId))) imageOverflow = true;
+            pendingImages.delete(key);
+          }
+          continue;
+        }
+        try {
+          const [item] = await readNativeItems(candidate.turnId, [candidate.itemId], historyAbort.signal);
+          if (!current()) continue;
+          if (!item) { imageVerificationSuspended = true; return; }
+          if (item.type === 'imageGeneration' || (item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_sticker')) {
+            await applyVerifiedImage(candidate.session, candidate.turnId, item, current);
+          }
+          if (candidate.version === version) pendingImages.delete(key);
+        } catch (error) {
+          if (closing) return;
+          if (!current()) continue;
+          imageVerificationSuspended = true; return;
+        }
+      }
+    })();
+    imageVerification = work;
+    historyTasks.add(work);
+    const finished = () => {
+      historyTasks.delete(work);
+      if (imageVerification === work) imageVerification = undefined;
+      if (!closing && !imageVerificationSuspended && (pendingImages.size || imageOverflow)) kickImageVerification();
+      else if (!closing && !imageVerificationSuspended && activeTurnId) {
+        for (const listener of activeImageRecoveryListeners) listener(activeTurnId, false, imageOverflowRecovered || imageOrderInterleaved);
+        imageOverflowRecovered = false; imageOrderInterleaved = false;
+      }
+    };
+    void work.then(finished, finished);
+  }
+
+  function queueImageVerification(turnId: string, itemId: string): void {
+    const session = threadId, key = JSON.stringify([session, turnId, itemId]);
+    for (const listener of activeImageRecoveryListeners) listener(turnId, true, false);
+    const previous = pendingImages.get(key);
+    if (previous) {
+      previous.version = ++imageVersion; previous.historyId = mediaHistoryId; previous.ownerGeneration = mediaPublisher?.generation ?? '';
+    } else if (pendingImages.size < 8) {
+      pendingImages.set(key, { session, turnId, itemId, historyId: mediaHistoryId, ownerGeneration: mediaPublisher?.generation ?? '', version: ++imageVersion });
+    } else imageOverflow = true;
+    imageVerificationSuspended = false;
+    kickImageVerification();
+  }
+
   function onServerEvent(notification: SupportedNotification): void {
     if (closing) return;
     const notificationThread = record(notification.params).threadId;
     if (typeof notificationThread === 'string' && notificationThread !== threadId) return;
+    if (notification.method === 'turn/started' || notification.method === 'turn/completed'
+      || notification.method === 'item/started' || notification.method === 'item/completed') mediaEventSequence++;
+    const terminalNotification = notification.method === 'turn/completed';
+    const item = record(record(notification.params).item);
+    const eventTurnId = record(notification.params).turnId;
+    if (notification.method === 'item/completed' && typeof eventTurnId === 'string' && eventTurnId !== activeTurnId
+      && !turns.has(eventTurnId) && item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_voice'
+      && typeof item.id === 'string' && item.id) queueOldVoiceCheck(eventTurnId, item.id, item.status === 'failed');
+    if ((imageVerification || pendingImages.size || imageOverflow) && eventTurnId === activeTurnId
+      && (notification.method === 'item/started' || notification.method === 'item/completed')
+      && item.type !== 'imageGeneration' && !(item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_sticker')) imageOrderInterleaved = true;
+    if (notification.method === 'item/completed' && typeof eventTurnId === 'string' && typeof item.id === 'string'
+      && (item.type === 'imageGeneration' || (item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_sticker'))) {
+      if (eventTurnId === activeTurnId && isActiveTurn(turns.get(eventTurnId))) queueImageVerification(eventTurnId, item.id);
+      else for (const listener of indexedItemListeners) listener(eventTurnId, item.id, mayAddVisibleItem(item));
+      return;
+    }
+    const itemKey = notification.method === 'item/completed' && item.type === 'mcpToolCall'
+      && item.server === 'companion' && item.tool === 'send_voice'
+      && typeof item.id === 'string' && typeof eventTurnId === 'string'
+      ? JSON.stringify([eventTurnId, item.id]) : undefined;
+    let itemVersion: number | undefined;
+    if (itemKey) {
+      const state = pendingMediaItemEvents.get(itemKey) ?? { version: 0, pending: 0 };
+      itemVersion = ++state.version; state.pending++; pendingMediaItemEvents.set(itemKey, state);
+    }
+    if (terminalNotification) pendingTerminalNotifications++;
+    if (imageVerificationSuspended && (notification.method === 'turn/started'
+      || (notification.method === 'item/completed' && item.type === 'userMessage'))) {
+      imageVerificationSuspended = false; kickImageVerification();
+    }
     // A server request (for example item/tool/call) can arrive before the
     // response to turn/start or turn/steer. Prime this mapping synchronously
     // from the event payload so the request is associated with its turn while
@@ -2001,30 +2817,41 @@ export async function createPartner(config: Config, credentials: Credentials, de
           for (const intent of rejectedSteers) if (!intent.turnId) intent.turnId = turn.id;
         }
         activeTurnId = turn.id;
-        activeOperationId = sourceIdsForTurn(turn.id)[0] ?? activeOperationId;
         if (!turnControllers.has(turn.id)) turnControllers.set(turn.id, new AbortController());
         notify();
       }
     }
     eventChain = eventChain.then(async () => {
-      await handleServerEvent(notification);
+      await handleServerEvent(notification, itemKey ? () => pendingMediaItemEvents.get(itemKey)?.version === itemVersion : undefined);
       if (notification.method === 'turn/started' || notification.method === 'item/completed' || notification.method === 'turn/completed') {
         const params = record(notification.params);
+        if (params.threadId !== threadId) return;
         const item = record(params.item);
         const turn = record(params.turn);
         const turnId = typeof params.turnId === 'string' ? params.turnId : typeof turn.id === 'string' ? turn.id : '';
-        const ids = new Set<string>(turnId ? sourceIdsForTurn(turnId) : []);
-        if (item.type === 'userMessage' && typeof item.clientId === 'string') ids.add(item.clientId);
-        for (const id of ids) if (nativeDeliveryAdmissions.has(id)) {
-          if (nativeDeliveryChecks.has(id)) { nativeDeliveryCheckPending.add(id); continue; }
+        const observed = notification.method === 'item/completed' ? [item] : Array.isArray(turn.items) ? turn.items.map(record) : [];
+        const hints = new Map<string, { turnId: string; itemId: string }>();
+        for (const value of observed) if (turnId && value.type === 'userMessage' && typeof value.id === 'string' && value.id && typeof value.clientId === 'string') {
+          for (const id of expandClientId(value.clientId)) hints.set(id, { turnId, itemId: value.id });
+        }
+        for (const [id, hint] of hints) if (nativeDeliveryAdmissions.has(id)) {
+          if (nativeDeliveryChecks.has(id)) { nativeDeliveryCheckPending.set(id, hint); continue; }
           nativeDeliveryChecks.add(id);
           void (async () => {
-            do {
-              nativeDeliveryCheckPending.delete(id);
-              try { await lookupNativeDelivery(id, async () => true); }
-              catch (error) { if (!closing) processError('delivery.reconcile_failed', error, { operationId: id }); }
-            } while (!closing && nativeDeliveryCheckPending.has(id));
-          })().finally(() => { nativeDeliveryChecks.delete(id); nativeDeliveryCheckPending.delete(id); });
+            try {
+              let nextHint: typeof hint | undefined = hint;
+              do {
+                nativeDeliveryCheckPending.delete(id);
+                try { await lookupNativeDelivery(id, async () => true, true, undefined, nextHint); }
+                catch (error) { if (!closing) processError('delivery.reconcile_failed', error, { operationId: id }); }
+                nextHint = nativeDeliveryCheckPending.get(id);
+              } while (!closing && nextHint);
+            } finally {
+              // Release ownership in the same microtask as the last check so
+              // a later notification can always start its own reconciliation.
+              nativeDeliveryChecks.delete(id); nativeDeliveryCheckPending.delete(id);
+            }
+          })();
         }
       }
     }).catch(async (error) => {
@@ -2034,21 +2861,32 @@ export async function createPartner(config: Config, credentials: Credentials, de
       await disableMedia();
       processError('event.failed', error, { method: notification.method, failureCode: failure.code, recoverable: !failure.durable });
       notify();
+    }).finally(() => {
+      if (terminalNotification) pendingTerminalNotifications--;
+      if (itemKey) {
+        const state = pendingMediaItemEvents.get(itemKey);
+        if (state && --state.pending === 0) pendingMediaItemEvents.delete(itemKey);
+      }
     });
   }
 
   const contextFile = bootstrapPath(paths.workspaceRoot);
-  try {
+  const startNative = async () => { try {
     // The MCP starts before hydration, so acquire a new generation only after
     // entering startup's cleanup scope and publish only once history is ready.
-    try { mediaPublisher = await createMediaPublisher(paths.conversationMedia); }
+    try { mediaPublisher = await createMediaPublisher(paths.conversationMedia); mediaOwnerAbort = new AbortController(); }
     catch (error) { await disableMedia(error); }
     const markerPath = join(paths.managedRoot, 'thread.json');
     let marker: { threadId?: string; model?: string } | undefined;
     try { marker = JSON.parse(await readFile(markerPath, 'utf8')) as { threadId?: string; model?: string }; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     startupPending = !marker?.threadId;
-    await refreshBootstrap();
+    if (marker?.threadId) threadId = marker.threadId;
+    // A resumed thread does not consume startup context. Refresh its
+    // workspace state without replacing the last completed compact handoff.
+    deferBootstrap = !startupPending;
+    if (deferBootstrap) await prepareResumeBootstrap(true);
+    else await refreshBootstrap();
     const injected = dependencies.appServer ?? {};
     const selectedCodexPath = injected.codexPath ?? config.codex.command;
     const environment = {
@@ -2125,28 +2963,26 @@ export async function createPartner(config: Config, credentials: Credentials, de
       const started = await connectedAppServer.call('thread/start', start);
       threadId = started.thread.id;
       if (!threadId) throw new Error('Codex app-server did not return a thread id');
+      if (started.thread.historyMode !== 'paginated') throw new Error('Codex did not create a paginated thread');
       await writeFile(markerPath, JSON.stringify({ threadId, model: currentModel }), { mode: 0o600 });
       return started;
     };
     if (marker?.threadId) {
       const resume: v2.ThreadResumeParams = { ...shared, threadId: marker.threadId, excludeTurns: true };
-      try {
-        response = await connectedAppServer.call('thread/resume', resume);
-        threadId = response.thread.id;
-        resumed = true;
-      } catch (error) {
-        if (!noRolloutForThread(error) || messageIds.size) throw error;
-        await unlink(markerPath);
-        marker = undefined;
-        startupPending = true;
-        await refreshBootstrap();
-        response = await startThread();
-      }
+      response = await connectedAppServer.call('thread/resume', resume);
+      if (response.thread.id !== marker.threadId) throw new Error('Codex resumed a different thread');
+      threadId = response.thread.id;
+      resumed = true;
     } else {
       response = await startThread();
     }
     baselineEffort = response.reasoningEffort;
-    historyMode = response.thread.historyMode;
+    if (response.thread.historyMode !== 'paginated') {
+      throw new Error(`Native thread ${threadId} uses legacy history; inspect with codex migrate-rollouts --thread ${threadId} and apply the native migration explicitly before starting Partner`);
+    }
+    rememberMediaPublication();
+    mediaHistoryId = await store.chatSyncGeneration(threadId);
+    mediaCollection = historyMediaCollection(threadId, mediaHistoryId);
     if ((response.serviceTier ?? 'default') !== serviceTier) {
       throw new Error(`Codex did not apply saved Fast=${currentFast}: requested ${serviceTier}, received ${response.serviceTier ?? 'default'}. Check native model/account tier availability and restart Partner.`);
     }
@@ -2169,21 +3005,43 @@ export async function createPartner(config: Config, credentials: Credentials, de
     if (resumed && marker?.threadId && marker.model !== currentModel) {
       await writeFile(markerPath, JSON.stringify({ threadId, model: currentModel }), { mode: 0o600 });
     }
-    await hydrateHistory();
-    await eventChain;
-    for (const turnId of turnResults.keys()) {
-      if (mediaFaulted) break;
-      await updateMediaTurn(turnId, false);
+    if (!photoCollection) photoCollection = createHash('sha256').update(JSON.stringify(['chat-photos-v1', threadId, mediaHistoryId])).digest('hex');
+    const newest = await readNativeTurnPage(undefined, 'desc');
+    if (newest.turn && isActiveTurn(newest.turn)) {
+      const turn = registerTurn(newest.turn)!;
+      restoredPartialActiveTurnId = turn.id;
+      observeNotificationTurn(turn.id);
+      const first = await readNativeItemPage(turn.id);
+      const last = first.nextCursor ? await readNativeItemPage(turn.id, undefined, 'desc') : first;
+      const items = [...first.items, ...[...last.items].reverse()].filter((item, index, all) =>
+        all.findIndex(other => other.id === item.id) === index);
+      turn.items = items;
+      if (userItems(turn).length) await projectTurn(turn, false, false, false, undefined, undefined, true);
+      syncActiveTurn();
     }
-    mediaWork = mediaWork.catch(() => undefined).then(async () => {
-      const publisher = mediaPublisher;
-      if (storageError || closing || mediaFaulted || !publisher) return;
-      await publisher.publish(threadId, mediaCursorKey, [...mediaEntries.values()].flat());
-      if (!closing && !mediaFaulted && mediaPublisher === publisher) mediaReady = true;
-    }).catch(error => disableMedia(error));
-    await mediaWork;
+    for (const message of await unresolvedMessages()) unresolvedInputIds.add(message.id);
+    await eventChain;
+    deferBootstrap = false;
     startupPending = false;
-    await refreshBootstrap();
+    await prepareResumeBootstrap();
+    const { createCodexChatBackend } = await import('./chat.ts');
+    createCodexChatBackend(partner);
+    try {
+      await partner.historyMediaPrepare(mediaHistoryId);
+      requestMediaScan?.();
+    } catch (error) {
+      // Media ownership is independent of chat startup. Keep its readers
+      // unavailable when the publisher cannot be prepared.
+      await disableMedia(error);
+    }
+    const reusableContext = verifiedResumeContext?.session === threadId && verifiedResumeContext.version === eventSequence;
+    // prepareResumeBootstrap already checked the saved frontier. Reuse that
+    // decision instead of asking native for the same proof a second time.
+    const context = partner.historyRefreshContext(reusableContext);
+    if (resumed && newest.turn && !reusableContext) {
+      firstStartContext = { session: threadId, work: context };
+    }
+    partner.historyTrack(context); void context.catch(() => {});
     drainExternal();
     alarmTimer = setInterval(() => { void checkAlarms(); }, 5_000);
     void checkAlarms();
@@ -2199,15 +3057,17 @@ export async function createPartner(config: Config, credentials: Credentials, de
     await store.close().catch(() => undefined);
     stickers.close();
     throw error;
-  }
+  } };
 
   function normalizeSubmission(value: Submission): Submission {
     const input = validateSubmission(value);
     return { operationId: input.operationId, text: input.text, ...(input.images?.length ? { images: input.images.map(({ attachmentId, name, mediaType, availability, sticker }) => ({ attachmentId, name, mediaType, availability, ...(sticker ? { sticker: { id: sticker.id, version: sticker.version } } : {}) })) } : {}), ...(input.files?.length ? { files: input.files.map(({ attachmentId, name, mediaType, size, availability }) => ({ attachmentId, name, mediaType, size, availability })) } : {}) };
   }
 
-  async function lookupNativeDelivery(operationId: string, authorize: () => Promise<boolean>, readHistory = true, authorizeCommit?: () => boolean) {
+  async function lookupNativeDelivery(operationId: string, authorize: () => Promise<boolean>, readHistory = true, authorizeCommit?: () => boolean,
+    hint?: { turnId: string; itemId: string }) {
     operationId = validateSubmission({ operationId, text: 'x' }).operationId;
+    const invocation = ++nativeDeliveryLookupSequence;
     // Capture the attempt at invocation, before authorization or history can wait.
     const initial = store.deliveryAttempt(operationId, threadId).then(value => ({ value }), error => ({ error }));
     await mutationGuard(threadId, authorize);
@@ -2221,33 +3081,84 @@ export async function createPartner(config: Config, credentials: Credentials, de
     const current = await store.deliveryAttempt(operationId, threadId);
     await mutationGuard(threadId, authorize);
     if (!current || current.attempt !== attempt || current.state !== delivery.state) return null;
-    if (delivery.state !== 'unknown') return deliveryReceipt(operationId, attempt, delivery.state);
+    if (delivery.state !== 'unknown') {
+      const receipt = await deliveryReceipt(operationId, attempt, delivery.state);
+      await mutationGuard(threadId, authorize);
+      const latest = await store.deliveryAttempt(operationId, threadId);
+      await mutationGuard(threadId, authorize);
+      return latest?.attempt === attempt && latest.state === delivery.state ? receipt : null;
+    }
     if (!readHistory) return null;
 
     if (!appServer) return null;
     let found = false;
+    let foundTurnId: string | undefined;
+    let foundItem: OfficialItem | undefined;
     try {
-      if (historyMode === 'paginated') {
-        let cursor: string | undefined;
-        const visited = new Set<string>();
-        do {
-          const page = await appServer.call('thread/items/list', { threadId, ...(cursor ? { cursor } : {}), limit: 100, sortDirection: 'asc' });
-          for (const entry of page.data) {
-            const item = 'item' in entry ? entry.item : entry;
-            if (record(item).clientId === operationId && await verifiedNativeDeliveryInput(operationId, item) !== undefined) { found = true; break; }
+      const location = await store.inputSegment(operationId);
+      let scanRecent = !location && !hint;
+      const candidates = [hint, ...(location ? [{ turnId: location.turn_id, itemId: location.item_id }] : [])]
+        .filter((value, index, values): value is { turnId: string; itemId: string } => !!value && values.findIndex(other => other?.turnId === value.turnId && other.itemId === value.itemId) === index);
+      for (const candidate of candidates) {
+        const items = await readNativeItems(candidate.turnId, [candidate.itemId]);
+        for (const item of items) {
+          if (await verifiedNativeDeliveryInput(operationId, item) !== undefined) {
+            found = true; foundTurnId = candidate.turnId; foundItem = item; break;
           }
-          const next = page.nextCursor ?? undefined;
-          if (!next || found) break;
-          if (!page.data.length || visited.has(next)) break;
-          visited.add(next); cursor = next;
-        } while (true);
-      } else if (historyMode === 'legacy') {
-        const response = await appServer.call('thread/read', { threadId, includeTurns: true });
-        if (response.thread.id === threadId && response.thread.historyMode === 'legacy') {
-          for (const turn of response.thread.turns) {
-            for (const item of turn.items ?? []) if (record(item).clientId === operationId && await verifiedNativeDeliveryInput(operationId, item) !== undefined) { found = true; break; }
+        }
+        if (found) break;
+        // Older projections could invent an item ID equal to the operation ID
+        // before native observation. A missing such item is not a locator.
+        if (!hint && !items.length && candidate.itemId === operationId) scanRecent = true;
+      }
+      if (!found && scanRecent) {
+        // Absence from this bounded recent evidence is never a rejection.
+        // This endpoint cannot defer tool output without a turn ID; retain the
+        // existing 100-item evidence window with one physical item per response.
+        let cursor: string | undefined, remaining = 100;
+        let checkedLocation: string | undefined;
+        const seen = new Set<string>();
+        while (remaining > 0) {
+          await mutationGuard(threadId, authorize);
+          const location = await store.inputSegment(operationId);
+          const locationKey = location && JSON.stringify([location.turn_id, location.item_id]);
+          if (location && locationKey !== checkedLocation) {
+            checkedLocation = locationKey;
+            const items = await readNativeItems(location.turn_id, [location.item_id]);
+            for (const item of items) {
+              if (await verifiedNativeDeliveryInput(operationId, item) !== undefined) {
+                found = true; foundTurnId = location.turn_id; foundItem = item; break;
+              }
+            }
             if (found) break;
           }
+          const limit = 1;
+          const key = JSON.stringify([threadId, operationId, attempt, cursor ?? null]);
+          // A caller may share a request only if it started before that request.
+          // An earlier response cannot establish what a later caller can see.
+          let pending = nativeDeliveryPages.get(key)?.find(value => value.afterInvocations >= invocation);
+          if (!pending) {
+            const read = appServer.call('thread/items/list', { threadId, limit, sortDirection: 'desc', ...(cursor ? { cursor } : {}) });
+            const entry = { afterInvocations: nativeDeliveryLookupSequence, promise: read };
+            entry.promise = read.finally(() => {
+              const values = nativeDeliveryPages.get(key)?.filter(value => value !== entry);
+              if (values?.length) nativeDeliveryPages.set(key, values); else nativeDeliveryPages.delete(key);
+            });
+            nativeDeliveryPages.set(key, [...(nativeDeliveryPages.get(key) ?? []), entry]);
+            pending = entry;
+          }
+          const page = await pending.promise;
+          if (page.data.length > limit) throw new Error('Invalid native delivery page');
+          for (const entry of page.data) {
+            const item = 'item' in entry ? entry.item : entry;
+            if (record(item).clientId === operationId && await verifiedNativeDeliveryInput(operationId, item) !== undefined) {
+              found = true; foundTurnId = 'item' in entry ? entry.turnId : undefined; foundItem = record(item); break;
+            }
+          }
+          remaining -= page.data.length;
+          if (found || remaining === 0 || page.nextCursor === null) break;
+          if (!page.data.length || !page.nextCursor || page.nextCursor === cursor || seen.has(page.nextCursor)) throw new Error('Invalid native delivery continuation');
+          seen.add(page.nextCursor); cursor = page.nextCursor;
         }
       }
     } catch {
@@ -2260,13 +3171,17 @@ export async function createPartner(config: Config, credentials: Credentials, de
       await mutationGuard(threadId, authorize);
       const current = await store.deliveryAttempt(operationId, threadId);
       if (!current || current.attempt !== attempt || current.state === 'failed') return null;
-      if (current.state === 'accepted') return deliveryReceipt(operationId, attempt, 'accepted');
+      if (current.state === 'accepted') return deliveryReceipt(operationId, attempt, 'accepted', foundTurnId);
       await mutationGuard(threadId, authorize);
       const next = await store.transitionDeliveryAttempt(operationId, threadId, attempt, 'accepted', commitGuard(threadId, authorizeCommit));
       if (!next) return null;
-      const ownerTurn = operationTurn(operationId);
-      if (ownerTurn && mediaReady) await updateMediaTurn(ownerTurn.id);
-      const receipt = deliveryReceipt(operationId, next.attempt, 'accepted');
+      if (foundTurnId && foundItem && mergeItem(foundTurnId, foundItem)) {
+        const turn = turns.get(foundTurnId);
+        if (turn) await projectTurn(turn);
+      }
+      const ownerTurnId = foundTurnId ?? await operationTurnId(operationId);
+      if (ownerTurnId && mediaReady) await updateMediaTurn(ownerTurnId);
+      const receipt = await deliveryReceipt(operationId, next.attempt, 'accepted', ownerTurnId);
       notifyDelivery(receipt);
       if (!closing) notify();
       return receipt;
@@ -2356,7 +3271,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
               const ref = staged.refs.find(item => item.attachmentId === image.id);
               if (ref?.sticker) {
                 let media;
-                try { media = await store.stagedMedia(image.id, threadId); }
+                try { media = await store.stagedMedia(image.id, threadId, id); }
                 catch (error) {
                   const code = (error as NodeJS.ErrnoException).code;
                   if (nativeDelivery && (['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP', 'EISDIR', 'EIO'].includes(code ?? '') || (error instanceof Error && /^Sticker variant (unavailable|changed)$/u.test(error.message)))) throw new LocalDeliveryPreparationError(error);
@@ -2395,7 +3310,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
         const failed = await store.transitionDeliveryAttempt(id, threadId, deliveryAttempt, 'failed', guard?.beforeCommit);
         if (!failed) return;
         if (guard) await mutationGuard(guard.sessionId, guard.authorize);
-        notifyDelivery(deliveryReceipt(id, failed.attempt, 'failed'));
+        notifyDelivery(await deliveryReceipt(id, failed.attempt, 'failed'));
         return;
       }
       if (guard) await mutationGuard(guard.sessionId, guard.authorize);
@@ -2405,14 +3320,14 @@ export async function createPartner(config: Config, credentials: Credentials, de
         if (!deliveryAttempt) return;
         nativeDeliveryAdmissions.add(id);
       }
-      messageIds.add(id);
       const message = await store.messageMeta(id);
       if (message) {
         messagesById.set(id, { created: message.created, sequence: message.sequence });
       }
-      if (operationTurn(id) || pendingStarts.has(id) || pendingSteers.some((intent) => intent.ids.includes(id)) || (await store.outcome(id))) return;
+      if (await operationKnown(id) || pendingStarts.has(id) || pendingSteers.some((intent) => intent.ids.includes(id)) || (await store.outcome(id))) return;
       if (unresolvedInputIds.has(id)) throw new Error('Message delivery is unresolved; inspect the conversation before retrying');
-      return { ids: [id], input, images: materialized, transportId: id, source: 'human', ...(nativeDelivery ? { deliveryAttempt } : {}) } satisfies InputIntent;
+      return { ids: [id], input, images: materialized, transportId: id, source: 'human', ...(nativeDelivery ? { deliveryAttempt } : {}),
+        ...(guard ? { beforeNative: async () => { await mutationGuard(guard.sessionId, guard.authorize); guard.beforeCommit?.(); } } : {}) } satisfies InputIntent;
     });
     // Durable admission has its own short serializer. Native attempts remain
     // ordered on the existing execution owner and are drained during close.
@@ -2422,7 +3337,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
         try {
           if (closing) { await markUnresolved(intent); return; }
           await eventChain;
-          if (operationTurn(id) || observedInputIds.has(id) || unresolvedInputIds.has(id) || (await store.outcome(id))) return;
+          if (await operationKnown(id) || observedInputIds.has(id) || unresolvedInputIds.has(id) || (await store.outcome(id))) return;
           syncActiveTurn();
           // Native acceptance can precede turn/started. Hold inputs until that
           // compaction ends instead of racing a new turn against its start.
@@ -2450,7 +3365,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
               if (observedInputIds.has(id) || !await store.confirmUnsubmittedInput(id) || observedInputIds.has(id)) return;
               const next = await store.transitionDeliveryAttempt(id, threadId, intent.deliveryAttempt!, 'failed');
               if (!next) return;
-              notifyDelivery(deliveryReceipt(id, next.attempt, 'failed'));
+              notifyDelivery(await deliveryReceipt(id, next.attempt, 'failed'));
               if (!closing) notify();
             });
           }
@@ -2471,18 +3386,225 @@ export async function createPartner(config: Config, credentials: Credentials, de
     return executed;
   }
 
-  return {
+  async function chatImageSource(id: string, includeSticker = false): Promise<{ image: StoredImage; sticker?: { id: string; version: string } } | undefined> {
+    const sessionId = threadId;
+    const staged = await store.stagedImageRef(id, sessionId);
+    if (closing || threadId !== sessionId) return undefined;
+    if (staged) return { image: staged.image, ...(includeSticker && staged.ref.sticker ? { sticker: staged.ref.sticker } : {}) };
+    const image = await store.imageMetadata(id);
+    if (closing || threadId !== sessionId) return undefined;
+    if (!image || !includeSticker) return image ? { image } : undefined;
+    const generated = await store.scopedGeneratedImage(sessionId, id);
+    if (closing || threadId !== sessionId) return undefined;
+    return { image, ...(generated?.sticker && generated.image.operation_id === image.operation_id && generated.image.path === image.path
+      && generated.image.media_type === image.media_type ? { sticker: generated.sticker } : {}) };
+  }
+
+  const partner = {
     keetEnabled,
     postEnabled,
     historyStore: store,
     historySession() { return threadId; },
+    historyEventVersion() { return eventSequence; },
+    historyContextFrontier: nativeContextFrontier,
+    historyUseContextReader(reader: (budget: number, limit: number) => Promise<VerifiedTextRounds | undefined>) { readVerifiedContext = reader; },
+    async historyRefreshContext(skipMatching = false) {
+      if (closing || deferBootstrap) return;
+      const version = eventSequence;
+      if (skipMatching) {
+        if (verifiedResumeContext?.session === threadId && verifiedResumeContext.version === version) return;
+        let saved: { threadId?: unknown; context?: unknown; compact?: unknown; history?: unknown; native?: unknown } | undefined;
+        try { saved = JSON.parse(await readFile(contextFile, 'utf8')); } catch { /* No reusable excerpt exists. */ }
+        if (await reusableNativeBootstrap(saved)) return;
+      }
+      const verified = await readVerifiedContext?.(CONTEXT_TOKEN_BUDGET, config.codex.context_round_limit);
+      if (verified !== undefined && version === eventSequence) await refreshBootstrap(verified, version);
+    },
+    historyActiveTurn() { return activeTurnId; },
+    historyMediaVersion() { return mediaEventSequence; },
+    historyRequestNativeRepair(session: string, generation: string, version: number) {
+      if (closing || threadId !== session || mediaHistoryId !== generation || mediaEventSequence !== version) return;
+      confirmedNativeRepair = { session, generation, version }; requestMediaScan?.();
+    },
+    historyMediaScanning() { mediaReady = false; },
+    historyTerminalPending() { return pendingTerminalNotifications > 0; },
+    historyIsExplicitCompaction(turnId: string) { return turnId === explicitCompactionTurnId; },
+    historySignal() { return historyAbort.signal; },
+    historyTrack(work: Promise<unknown>) {
+      historyTasks.add(work);
+      void work.then(() => historyTasks.delete(work), () => historyTasks.delete(work));
+    },
+    historyIdle: settleHistoryTasks,
     async historyFence() { await eventChain; },
+    async historyMediaInvalidate() {
+      rememberMediaPublication();
+      mediaReady = false;
+      mediaHistoryId = ''; mediaCollection = '';
+      const publisher = mediaPublisher; mediaPublisher = undefined;
+      mediaOwnerAbort?.abort(); mediaOwnerAbort = undefined;
+      if (publisher) {
+        await publisher.revoke();
+        await mediaWork.catch(() => undefined);
+        await publisher.close();
+      }
+    },
+    async historyMediaPrepare(historyId: string) {
+      if (!historyId || !threadId || closing || storageError || mediaFaulted) throw new Error('Media publisher unavailable');
+      if (mediaHistoryId && mediaHistoryId !== historyId) throw new Error('Media history generation changed');
+      if (!mediaPublisher) {
+        const publisher = await createMediaPublisher(paths.conversationMedia);
+        if (closing || storageError || mediaFaulted) {
+          await publisher.close();
+          throw new Error('Media publisher unavailable');
+        }
+        mediaPublisher = publisher;
+        mediaOwnerAbort = new AbortController();
+      }
+      if (closing || storageError || mediaFaulted) throw new Error('Media publisher unavailable');
+      mediaHistoryId = historyId;
+      mediaCollection = historyMediaCollection(threadId, historyId);
+      if (imageOverflow || pendingImages.size) { imageVerificationSuspended = false; kickImageVerification(); }
+    },
+    async historyMediaPrepareScan(historyId: string) {
+      const context = await this.historyMediaTargets(historyId);
+      const reader = new DatabaseSync(paths.database, { readOnly: true });
+      let published: ReturnType<typeof readMediaIndexView>;
+      try { published = readMediaIndexView(reader, 'live'); } finally { reader.close(); }
+      context.beforeCommit();
+      // An unbound new owner is already invisible to the standalone reader.
+      // Rotate only an owner whose current publication is actually readable.
+      if (JSON.stringify(published) === JSON.stringify(context.view)) {
+        await this.historyMediaInvalidate();
+        await this.historyMediaPrepare(historyId);
+      }
+    },
+    async historyMediaTargets(historyId: string) {
+      const publisher = mediaPublisher, session = threadId, collection = mediaCollection;
+      if (!publisher || !session || !collection || mediaHistoryId !== historyId || collection !== historyMediaCollection(session, historyId) || mediaFaulted || storageError || closing) throw new Error('Media publisher unavailable');
+      await publisher.assertOwned();
+      const marker = readFileSync(join(paths.managedRoot, 'thread.json'), 'utf8');
+      if ((JSON.parse(marker) as { threadId?: string }).threadId !== session) throw new Error('Media session changed');
+      const beforeCommit = () => {
+        publisher.assertActive();
+        if (closing || storageError || mediaFaulted || mediaPublisher !== publisher || threadId !== session || mediaHistoryId !== historyId || mediaCollection !== collection || readFileSync(join(paths.managedRoot, 'thread.json'), 'utf8') !== marker) throw new Error('Media publisher unavailable');
+      };
+      beforeCommit();
+      return { targets: [{ collectionId: photoCollection, kinds: ['photo'] as const },
+        { collectionId: collection, kinds: ['file', 'voice'] as const }], beforeCommit,
+        view: { kind: 'live' as const, collectionId: collection, sessionId: session, generation: publisher.generation, cursorKey: mediaCursorKey } };
+    },
+    async historyMediaPublished(historyId: string) {
+      const context = await this.historyMediaTargets(historyId);
+      const scan = await store.mediaScanState(threadId, historyId);
+      const reader = new DatabaseSync(paths.database, { readOnly: true });
+      try {
+        if (!scan.complete || JSON.stringify(readMediaIndexView(reader, 'live')) !== JSON.stringify(context.view)) throw new Error('Media publication changed');
+      } finally { reader.close(); }
+      context.beforeCommit();
+      if (!photosPublished && scan.complete) {
+        await store.writeMediaIndex(photoCollection, [], { kind: 'photos', collectionId: photoCollection }, context.beforeCommit);
+        photosPublished = true;
+      }
+      mediaReady = true;
+      await unlink(paths.conversationMedia).catch(() => undefined);
+      for (const obsolete of replacedMediaCollections) {
+        replacedMediaCollections.delete(obsolete);
+        if (obsolete === context.view.collectionId) continue;
+        const cleanup = (async () => {
+          while (!closing && await store.pruneUnpublishedMediaIndex(obsolete) === 128) await new Promise<void>(resolve => setImmediate(resolve));
+        })().catch(error => processError('media.cleanup_failed', error));
+        mediaCleanup = Promise.all([mediaCleanup, cleanup]).then(() => undefined);
+      }
+    },
+    historyItems: readNativeItems,
+    historyItemPage: readNativeItemPage,
+    async historyProjectionBatch(turn: OfficialTurn, items: OfficialItem[], firstSourceId: string, currentMediaEvent?: () => boolean, includeMedia = true, sourceOffset = 0): Promise<NativeHistoryBatch> {
+      const session = threadId, collection = mediaCollection, historyId = mediaHistoryId;
+      const sources = await materializeHistorySources(turn, items);
+      const rows: NativeProjectionRow[] = [];
+      for (const item of items) {
+        if (typeof item.id !== 'string' || !item.id || !timelineKind(item)) continue;
+        const ids = item.type === 'userMessage' ? expandClientId(typeof item.clientId === 'string' ? item.clientId : '') : [item.id];
+        for (const messageId of ids) rows.push({ ordinal: rows.length + 1, messageId, turnId: turn.id, itemId: item.id });
+      }
+      const photos: MediaIndexEntry[] = [], live: MediaIndexEntry[] = [];
+      if (includeMedia) {
+        const [posts, matrices] = await Promise.all([store.postSources(sources), store.matrixSources(sources)]);
+        for (const [sourceIndex, sourceId] of sources.entries()) {
+          const meta = await store.messageMeta(sourceId);
+          if (!meta) throw new HistoryProjectionMismatch('Native source metadata is unavailable');
+          const createdAt = matrices.get(sourceId)?.timestamp ?? posts.get(sourceId)?.timestamp ?? meta.created;
+          for (const file of await store.inputFiles(sourceId, fileOwner, session)) live.push({ kind: 'file', messageId: sourceId, turnId: turn.id, createdAt, attachmentId: file.id });
+          // A native historical image can predate an attachment row. Resolve
+          // it from this same scoped user item, as the live projection does.
+          const source = await inputForSource(sourceId, sourceLocation({ ...turn, items }, sourceId)?.item, sourceOffset + sourceIndex);
+          if (!sourceId.startsWith('keet:')) for (const image of source.images) {
+            const origin = isUnder(join(paths.managedRoot, 'historical-media'), image.path) ? 'historical' : 'human';
+            photos.push(await catalogueImage(origin, image, origin === 'historical' ? recordedTurnTime(turn.startedAt) ?? historicalFallbackTime(meta.sequence) : meta.created, turn.id));
+          }
+        }
+      }
+      const anchor = await store.messageMeta(firstSourceId);
+      if (!anchor) throw new HistoryProjectionMismatch('Native first source metadata is unavailable');
+      const sourceIds = [...new Set([firstSourceId, ...sources])];
+      for (const item of items) {
+        const id = item.type === 'imageGeneration' ? await projectGeneratedImage(turn.id, sourceIds, item, currentMediaEvent)
+          : item.type === 'mcpToolCall' ? await projectSticker(turn.id, sourceIds, item, currentMediaEvent) : undefined;
+        if (includeMedia && id && typeof item.id === 'string') {
+          const image = (await store.scopedGeneratedImageForItem(session, resultOperationId(turn.id), item.id))?.image;
+          if (image) photos.push(await catalogueImage('agent', image, completedTurnTime(turn.completedAt) ?? turnTime(turn.startedAt, now()), turn.id));
+        }
+      }
+      if (includeMedia) for (const voice of voiceDispatchesFromTurn({ ...turn, items })) live.push({ kind: 'voice',
+        messageId: voiceMessageId(resultOperationId(turn.id), voice.itemId, voice.id), turnId: turn.id, createdAt: anchor.created, audioId: voice.id, itemId: voice.itemId });
+      const publisher = mediaPublisher;
+      if ((photos.length || live.length) && (!publisher || mediaFaulted || storageError)) throw new Error('Media publisher unavailable');
+      const media = [...(photos.length ? [{ collectionId: photoCollection, entries: photos }] : []),
+        ...(live.length ? [{ collectionId: collection, entries: live }] : [])];
+      const beforeCommit = media.length ? () => {
+        publisher!.assertActive();
+        if (closing || storageError || mediaFaulted || mediaPublisher !== publisher || threadId !== session || mediaHistoryId !== historyId || mediaCollection !== collection) throw new Error('Media publisher unavailable');
+      } : undefined;
+      return { turn, items, firstSourceId, rows, sourceCount: sources.length, media, ...(beforeCommit ? { beforeCommit } : {}) };
+    },
+    async historySourceInItems(turn: OfficialTurn, items: readonly OfficialItem[]) {
+      const sources = await materializeHistorySources(turn, items);
+      for (const item of items) {
+        if (item.type !== 'userMessage') continue;
+        const ids = expandClientId(typeof item.clientId === 'string' ? item.clientId : '');
+        if (!ids.length) continue;
+        const first = ids[0]!;
+        const segment = await store.inputSegment(first);
+        if (!sources.includes(first) || !segment || segment.turn_id !== turn.id || segment.item_id !== officialItemId(item) || segment.segment_index !== 0) {
+          throw new HistoryProjectionMismatch('Native first source locator is unavailable');
+        }
+        return first;
+      }
+      return undefined;
+    },
+    historyTurnPage: readNativeTurnPage,
     historyTurns() {
       return [...turnResults.values()].filter(result => isTerminalTurn(turns.get(result.turnId)))
-        .sort((a, b) => Math.min(...a.sourceIds.map(id => messagesById.get(id)?.sequence ?? Number.MAX_SAFE_INTEGER)) - Math.min(...b.sourceIds.map(id => messagesById.get(id)?.sequence ?? Number.MAX_SAFE_INTEGER)))
         .map(result => result.turnId);
     },
     subscribeHistory(listener: (turnId: string) => void) { historyListeners.add(listener); return () => historyListeners.delete(listener); },
+    subscribeGenerationFence(listener: (session: string, generation: string) => Promise<() => void>) { generationFences.add(listener); return () => generationFences.delete(listener); },
+    subscribeIndexedItem(listener: (turnId: string, itemId: string, mayAdd: boolean) => void) { indexedItemListeners.add(listener); return () => indexedItemListeners.delete(listener); },
+    historyReleaseTurn(turnId: string) {
+      if (!isTerminalTurn(turns.get(turnId))) return;
+      const work = (async () => {
+        await admission; await eventChain; await mediaWork;
+        const turn = turns.get(turnId);
+        if (closing || !turn || !isTerminalTurn(turn) || activeTurnId === turnId) return;
+        const ids = turnInputs.get(turnId) ?? [];
+        if (ids.some(id => unresolvedInputIds.has(id))) return;
+        turns.delete(turnId); turnInputs.delete(turnId); turnResults.delete(turnId);
+        presentationFingerprints.delete(turnId); publishedTerminalTurns.delete(turnId); completedStreamItems.delete(turnId);
+        for (const id of ids) { observedInputIds.delete(id); messagesById.delete(id); }
+      })();
+      this.historyTrack(work);
+      void work.catch(() => {});
+    },
     async relationship() {
       const history = (await readRelationshipJournal(paths.relationshipJournal)).reverse();
       return { scope: createHash('sha256').update(paths.workspaceRoot).digest('hex'), current: stateFromHistory(history) };
@@ -2505,14 +3627,14 @@ export async function createPartner(config: Config, credentials: Credentials, de
           if (!matches()) { processLog('post.ingress', { stage: 'account', status: 'rejected' }); throw invalid(); }
         }
         if (closing || storageError) throw new Error('Post ingress unavailable');
-        const id = await store.recordPostEvent(postOrigin,event,body, () => {
+        await store.recordPostEvent(postOrigin,event,body, () => {
           if (closing || storageError) throw new Error('Post ingress unavailable');
           if (!matches()) throw invalid();
         }).catch(error => {
           processLog('post.ingress', { stage: 'receipt', status: error?.code === 'MESSAGE_IDENTITY_CONFLICT' ? 'conflict' : error?.code === 'INVALID_POST_EVENT' ? 'rejected' : 'unavailable' }); throw error;
         });
         processLog('post.ingress', { stage: 'retained', platform: event.message.platform, kind: event.message.conversation.type });
-        messageIds.add(id); drainExternal(); notify();
+        drainExternal(); notify();
       })();
       externalIngressRevision += 1;
       postIngress.add(task);
@@ -2538,7 +3660,6 @@ export async function createPartner(config: Config, credentials: Credentials, de
         const localTime = new Date(now()).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
         const accepted = await store.recordKeetEvent({ eventId: message.eventId, sequence: message.sequence, destination: message.destination, senderLabel: message.senderLabel, text: `${message.text}${imageNote}`, originalText: message.text, ...(imageNote ? { imageNote } : {}), messageId: message.messageId, timestamp: message.timestamp, localTime, ...(trigger ? { trigger } : {}), ...(message.replyTo ? { replyTo: message.replyTo } : {}), ...(message.reactionContext ? { reactionContext: message.reactionContext } : {}), input: message.destination.kind === 'broadcast' || (message.destination.kind === 'group' && !trigger) ? undefined : { id: inputId, text: `${message.text}${imageNote}`, ...(isDm && fetched.images.length ? { images: fetched.images } : {}) } });
         if (accepted) {
-          if (message.destination.kind !== 'broadcast' && (message.destination.kind !== 'group' || trigger)) messageIds.add(inputId);
           drainExternal(); notify();
         }
       } finally { pendingKeetIngress -= 1; }
@@ -2548,9 +3669,9 @@ export async function createPartner(config: Config, credentials: Credentials, de
     async diaryEntry(name: string) { const entry = await readDiary(paths.workspaceRoot, name); return entry.status === 'found' ? entry.text : entry.status === 'missing' ? undefined : 'too-large' as const; },
     async audio(id: string) { try { return await readFile(join(paths.audio, `${id}.mp3`)); } catch { return undefined; } },
     async conversationMedia(sessionId: string, kind: MediaKind, cursor?: string) {
-      await eventChain; await mediaWork;
+      await eventChain; await mediaBoundaryPending; await mediaWork;
       if (!mediaReady || closing || storageError || sessionId !== threadId) throw new Error('Wrong or unavailable session');
-      const page = await readMediaPage(paths.conversationMedia, join(paths.managedRoot, 'thread.json'), sessionId, kind, cursor);
+      const page = await readIndexedMediaPage(paths.database, join(paths.managedRoot, 'thread.json'), sessionId, kind, cursor);
       if (!mediaReady || closing || storageError || sessionId !== threadId) throw new Error('Wrong or unavailable session');
       return page;
     },
@@ -2569,11 +3690,8 @@ export async function createPartner(config: Config, credentials: Credentials, de
         async favorite(input, allowed) { await mutationGuard(input.sessionId, authorize); if (!await allowed()) throw new Error('Unauthorized'); return { sticker: await stickers.favorite('human', input.stickerId, input.favorite, beforeCommit), favorite: input.favorite }; },
         async favoriteImage(input, allowed) {
           await mutationGuard(input.sessionId, authorize); await eventChain;
-          let source = catalogue.get(input.imageId);
-          if (!source) {
-            const metadata = await store.imageMetadata(input.imageId);
-            if (metadata) source = [...catalogue.values()].find(image => image.path === metadata.path);
-          }
+          const metadata = await store.imageMetadata(input.imageId);
+          const source = await readPhoto(paths.database, input.imageId, metadata?.path);
           if (!source || !source.available) throw new Error('Image is not in the conversation');
           const file = await open(source.path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
           let bytes: Buffer;
@@ -2605,7 +3723,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
             const info = await lstat(image.path); if (!info.isFile()) throw new Error('Staged sticker unavailable');
             const bytes = await readFile(image.path);
             const checked = inputImages(input.operationId, [{ type: 'image', name: image.name, mediaType: image.media_type, data: bytes.toString('base64') }]);
-            if (checked[0]?.id !== ref.attachmentId || !await store.stagedMedia(ref.attachmentId, input.sessionId)) throw new Error('Staged sticker changed');
+            if (checked[0]?.id !== ref.attachmentId || !await store.stagedMedia(ref.attachmentId, input.sessionId, input.operationId)) throw new Error('Staged sticker changed');
             if (!await allowed()) throw new Error('Unauthorized');
             await store.assertImageStageActive(input.operationId);
             await mutationGuard(input.sessionId, authorize); if (!await allowed()) throw new Error('Unauthorized');
@@ -2740,42 +3858,32 @@ export async function createPartner(config: Config, credentials: Credentials, de
         const staged = await store.stagedMedia(id, threadId).catch(() => undefined);
         return staged?.[variant] ? { bytes: Buffer.from(staged[variant], 'base64'), mediaType: 'image/jpeg' } : null;
       }
-      const staged = await store.stagedImageRef(id, threadId);
-      const metadata = staged?.image ?? await store.imageMetadata(id);
-      if (!metadata) return null;
-      // Store metadata belongs to this Partner's selected conversation, never a caller path.
+      const source = await chatImageSource(id);
+      if (!source) return null;
+      const { image: metadata } = source;
+      // Resolve a stored attachment ID; the caller never supplies a path.
       try {
         const file = await lstat(metadata.path); if (!file.isFile() || file.size > 32 * 1024 * 1024) return null;
-        const bytes = await readFile(metadata.path); const sticker = staged?.ref.sticker ?? stickerImageRefs.get(id);
-        if (sticker && createHash('sha256').update(bytes).digest('hex') !== sticker.version) return null;
+        const bytes = await readFile(metadata.path);
         return { bytes, mediaType: metadata.media_type };
       } catch { return null; }
     },
     async thumbnailSource(kind: 'chat' | 'album', id: string): Promise<ThumbnailSource | undefined> {
       if (kind === 'album') {
-        const image = catalogue.get(id);
+        const image = await readPhoto(paths.database, id);
         return image ? { path: image.path, noFollow: false } : undefined;
       }
-      const staged = await store.stagedImageRef(id, threadId);
-      const image = staged?.image ?? await store.imageMetadata(id);
+      const source = await chatImageSource(id);
+      const image = source?.image;
       if (!image || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(image.media_type)) return undefined;
-      const sticker = staged?.ref.sticker ?? stickerImageRefs.get(id);
-      return { path: image.path, noFollow: true, ...(sticker ? { stickerVersion: sticker.version } : {}) };
+      return { path: image.path, noFollow: true };
     },
     async sharedImageRef(id: string): Promise<ImageRef | undefined> {
-      const image = await store.imageMetadata(id) ?? (await store.stagedImageRef(id, threadId))?.image;
-      if (!image) return undefined;
-      const staged = await store.stagedImageRef(id, threadId);
-      const sticker = staged?.ref.sticker ?? stickerImageRefs.get(id);
+      const source = await chatImageSource(id, true);
+      if (!source) return undefined;
+      const { image, sticker } = source;
       let availability: ImageRef['availability'] = 'available';
-      try {
-        if (!sticker) await access(image.path);
-        else {
-          const file = await open(image.path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-          try { const stat = await file.stat(); if (!stat.isFile() || stat.size <= 0 || stat.size > imageLimits.maxImageBytes) throw new Error('Sticker original unavailable'); const bytes = await file.readFile(); if (bytes.length !== stat.size || createHash('sha256').update(bytes).digest('hex') !== sticker.version) throw new Error('Sticker original changed'); }
-          finally { await file.close(); }
-        }
-      } catch { availability = 'missing'; }
+      try { await access(image.path); } catch { availability = 'missing'; }
       return { attachmentId: id, name: image.name, mediaType: image.media_type as ImageRef['mediaType'], availability, ...(sticker ? { sticker } : {}) };
     },
     async image(id: string) {
@@ -2785,7 +3893,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
     },
     async conversationImages(options: { limit?: number; cursor?: string } = {}) {
       await eventChain;
-      const page = pageConversationImages(await withAvailability([...catalogue.values()]), options.limit ?? 5, options.cursor);
+      const page = await readPhotoPage(paths.database, options.limit ?? 5, options.cursor);
       const images = [];
       for (const { id, filename, path, mediaType, created, origin, available } of page.images) {
         const linked = available ? await store.imageAtPath(path) : undefined;
@@ -2799,7 +3907,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
           if (image && ref && image.operation_id === linked.operation_id && image.path === path && image.name === linked.name && image.media_type === mediaType && ref.attachmentId === linked.id && ref.name === linked.name && ref.mediaType === mediaType) {
             const file = await lstat(path).catch(() => undefined);
             if (file?.isFile() && file.size > 0 && file.size <= imageLimits.maxImageBytes) {
-              const source = { path, noFollow: true, ...(ref.sticker ? { stickerVersion: ref.sticker.version } : {}) };
+              const source = { path, noFollow: true };
               const identity = await thumbnailIdentity(source);
               const bytes = identity ? await readThumbnailSource(source, identity) : undefined;
               if (bytes && createHash('sha256').update(JSON.stringify([linked.operation_id, index, mediaType, linked.name])).update(bytes).digest('hex') === linked.id && await thumbnailIdentity(source) === identity) attachmentId = linked.id;
@@ -2812,11 +3920,12 @@ export async function createPartner(config: Config, credentials: Credentials, de
     },
     async sharedAlbum(options: { limit?: number; cursor?: string } = {}) {
       await eventChain;
-      const page = pageConversationImages(await withAvailability([...catalogue.values()]), options.limit ?? 30, options.cursor);
-      return { images: await Promise.all(page.images.map(async image => ({ ...image, catalogueId: image.id, id: (await store.imageAtPath(image.path))?.id ?? image.id }))), nextCursor: page.nextCursor };
+      const page = await readPhotoPage(paths.database, options.limit ?? 30, options.cursor);
+      return { images: await Promise.all(page.images.map(async ({ id, filename, path, mediaType, created, origin, available }) =>
+        ({ id: (await store.imageAtPath(path))?.id ?? id, filename, path, mediaType, created, origin, available, catalogueId: id }))), nextCursor: page.nextCursor };
     },
     async conversationImage(id: string) {
-      const image = catalogue.get(id); if (!image) return undefined;
+      const image = await readPhoto(paths.database, id); if (!image) return undefined;
       try { return { media_type: image.mediaType, data: await readFile(image.path) }; } catch { return undefined; }
     },
     streamingReply() {
@@ -2839,19 +3948,52 @@ export async function createPartner(config: Config, credentials: Credentials, de
     saveBackground: (kind: 'landscape' | 'portrait', data: Buffer, mediaType: string, authorized: () => boolean) => backgroundSettings.save(kind,data,mediaType,authorized,() => notify()),
     background: (kind: 'landscape' | 'portrait') => backgroundSettings.effective(kind),
     async petAsset(activity: import('./pet.ts').PetActivity) { return pet ? localPetClip(config.state, activity) : undefined; },
-    async snapshot(options: MessagePageOptions = {}, settled = true, selectedTurnIds?: readonly string[]) {
+    async snapshot(options: MessagePageOptions = {}, settled = true, selectedTurnIds?: readonly string[], projectionRows?: readonly NativeProjectionRow[], batch?: NativeHistoryBatch, signal?: AbortSignal, recentLive = false) {
       if (settled) await eventChain;
+      const sessionId = threadId;
+      if (imageVerificationSuspended && (pendingImages.size || imageOverflow)) { imageVerificationSuspended = false; kickImageVerification(); }
+      const recentActiveTurnId = recentLive ? activeTurnId : undefined;
+      if (batch) projectionRows = batch.rows;
       const selected = selectedTurnIds ? new Set(selectedTurnIds) : undefined;
-      const all = selected ? (await Promise.all([...selected].flatMap(id => (turnInputs.get(id) ?? []).map(source => store.messageMeta(source))))).filter((value): value is MessageMeta => !!value).sort((a, b) => a.sequence - b.sequence) : await store.allMessages();
+      const indexedTurns = new Map<string, OfficialTurn>();
+      const indexedInputs = new Map<string, string[]>();
+      const indexedAnchors = new Map<string, MessageMeta>();
+      if (batch && selected) {
+        const segment = await store.inputSegment(batch.firstSourceId);
+        const anchor = await store.messageMeta(batch.firstSourceId);
+        if (!segment || segment.turn_id !== batch.turn.id || segment.segment_index !== 0 || !anchor) throw new HistoryProjectionMismatch('Indexed native source locator is unavailable');
+        const firstItem = batch.items.find(item => item.id === segment.item_id) ?? (await readNativeItems(batch.turn.id, [segment.item_id], signal))[0];
+        if (firstItem?.type !== 'userMessage' || expandClientId(typeof firstItem.clientId === 'string' ? firstItem.clientId : '')[0] !== batch.firstSourceId) {
+          throw new HistoryProjectionMismatch('Indexed native source changed');
+        }
+        const inputs = new Set([batch.firstSourceId]);
+        for (const row of batch.rows) {
+          const source = await store.inputSegment(row.messageId);
+          if (source?.turn_id === batch.turn.id && source.item_id === row.itemId) inputs.add(row.messageId);
+        }
+        indexedAnchors.set(batch.turn.id, anchor);
+        indexedInputs.set(batch.turn.id, [...inputs]);
+        indexedTurns.set(batch.turn.id, { ...batch.turn, items: batch.items.some(item => item.id === firstItem.id) ? batch.items : [firstItem, ...batch.items], itemsView: 'full' });
+      }
+      const inputIds = (id: string) => projectionRows ? indexedInputs.get(id) ?? [] : turnInputs.get(id) ?? [];
+      const projectionTurn = (id: string) => projectionRows ? indexedTurns.get(id) : turns.get(id);
+      const changes = !selected && options.after !== undefined ? await store.messagePage(options) : undefined;
+      const recentPending = recentLive ? await store.pendingMessages() : undefined;
+      const liveIds = recentLive ? new Set([...(recentActiveTurnId ? inputIds(recentActiveTurnId) : []), ...(recentPending ?? []).map(message => message.id),
+        ...[...pendingStarts.values(), ...pendingSteers, ...rejectedSteers].flatMap(intent => intent.ids)]) : undefined;
+      const all = selected ? (await Promise.all([...selected].flatMap(id => inputIds(id).map(source => store.messageMeta(source))))).filter((value): value is MessageMeta => !!value).sort((a, b) => a.sequence - b.sequence)
+        : liveIds ? (await Promise.all([...liveIds].map(id => store.messageMeta(id)))).filter((value): value is MessageMeta => !!value).sort((a, b) => a.sequence - b.sequence)
+          : changes?.messages ?? await store.allMessages();
       // Capture pending bodies before their native items: an event can retire a
       // body after this read, but its registered item is then in the index.
       const inputRows = selected ? new Map((await Promise.all(all.map(async meta => {
         const payload = await store.inputPayload(meta.id); return payload ? [meta.id, { ...meta, input: payload.input }] as const : undefined;
-      }))).filter((value): value is readonly [string, MessageMeta & { input: string }] => !!value)) : new Map((await store.pendingMessages()).map((message) => [message.id, message]));
+      }))).filter((value): value is readonly [string, MessageMeta & { input: string }] => !!value)) : new Map((recentPending ?? await store.pendingMessages()).map((message) => [message.id, message]));
       const sources = new Map<string, { turnId: string; turn: OfficialTurn | undefined; item?: OfficialItem }>();
-      const sourceTurns = selected ? [...selected].map(id => [id, turnInputs.get(id) ?? []] as const) : turnInputs;
+      const sourceTurns = selected ? [...selected].map(id => [id, inputIds(id)] as const)
+        : recentLive ? (recentActiveTurnId ? [[recentActiveTurnId, inputIds(recentActiveTurnId)] as const] : []) : turnInputs;
       for (const [turnId, ids] of sourceTurns) {
-        const turn = turns.get(turnId);
+        const turn = projectionTurn(turnId);
         for (const id of ids) if (!sources.has(id)) sources.set(id, { turnId, turn });
         if (!turn) continue;
         for (const item of userItems(turn)) {
@@ -2867,9 +4009,10 @@ export async function createPartner(config: Config, credentials: Credentials, de
         store.keetContexts(missingIds), store.matrixSources(missingIds), store.postSources(missingIds),
       ]);
       const hidden = new Set(missingIds.filter(id => !pendingKeet.has(id) && !pendingMatrix.has(id) && !pendingPost.has(id) && !id.startsWith('alarm:')));
-      const page = selected ? { messages: all, cursor: 0, hasChangesMore: false, hasMore: false, before: null } : options.after === undefined
+      const page = selected ? { messages: all, cursor: 0, hasChangesMore: false, hasMore: false, before: null }
+        : recentLive ? { messages: all.filter(meta => !hidden.has(meta.id)), cursor: 0, hasChangesMore: false, hasMore: false, before: null } : options.after === undefined
         ? visibleHistoryPage(all.filter(meta => !hidden.has(meta.id)), [...turnResults.values()], options.before)
-        : await store.messagePage(options);
+        : changes!;
       const outcomes = await store.outcomes(page.messages.map((message) => message.id));
       const inputMeta = await store.inputImageMetadata(page.messages.map((message) => message.id));
       const fileMeta = new Map(await Promise.all(page.messages.map(async message => [message.id, await store.inputFiles(message.id, fileOwner, threadId)] as const)));
@@ -2877,10 +4020,18 @@ export async function createPartner(config: Config, credentials: Credentials, de
       const matrixSources = await store.matrixSources(page.messages.map((message) => message.id));
       const postSources = await store.postSources(page.messages.map((message) => message.id));
       const pageIds = new Set(page.messages.map((message) => message.id));
-      const pageTurns = [...(selected ? [...selected].flatMap(id => turnResults.get(id) ? [turnResults.get(id)!] : []) : turnResults.values())]
-        .filter((result) => result.sourceIds.some((id) => pageIds.has(id)))
-        .sort((a, b) => a.sequence - b.sequence || a.revision - b.revision);
-      const generatedMeta = await store.generatedImageMetadata(pageTurns.map((result) => resultOperationId(result.turnId)));
+      const indexedResults: TurnResult[] = projectionRows && selected ? [...selected].flatMap(turnId => {
+        const turn = indexedTurns.get(turnId), sourceIds = indexedInputs.get(turnId) ?? [], anchor = indexedAnchors.get(turnId);
+        if (!turn || !sourceIds.length) return [];
+        const completedAt = turnStatus(turn) === 'completed' ? completedTurnTime(turn.completedAt) : undefined;
+        return [{ turnId, sourceIds, sequence: anchor?.sequence ?? 0, revision: anchor?.revision ?? 0,
+          answers: [], error: errorFromTurn(turn), status: turnStatus(turn), generatedIds: [], voiceDispatches: [],
+          ...(completedAt === undefined ? {} : { completedAt }) }];
+      }) : [];
+      const pageTurns = [...(projectionRows ? indexedResults : selected ? [...selected].flatMap(id => turnResults.get(id) ? [turnResults.get(id)!] : [])
+        : recentLive ? recentActiveTurnId && turnResults.has(recentActiveTurnId) ? [turnResults.get(recentActiveTurnId)!] : [] : turnResults.values())]
+        .filter((result) => result.sourceIds.some((id) => pageIds.has(id)));
+      const generatedMeta = projectionRows ? [] : await store.generatedImageMetadata(pageTurns.map((result) => resultOperationId(result.turnId)));
       const history = selected ? [] : (await readRelationshipJournal(paths.relationshipJournal)).reverse();
       const state: CompanionState = stateFromHistory(history);
       const messages = [];
@@ -2921,9 +4072,21 @@ export async function createPartner(config: Config, credentials: Credentials, de
         for (let attempt = 0; attempt < 3; attempt++) {
           const activeStream = publicStreamingReply();
           const sampledStream = activeStream?.turnId === result.turnId ? activeStream : undefined;
-          const turn = turns.get(result.turnId);
-          const slots = await store.timelineSlots(threadId, result.turnId);
+          const turn = projectionTurn(result.turnId);
           const items = turn?.items ?? [];
+          const itemIds = items.flatMap(item => typeof item.id === 'string' ? [item.id] : []);
+          const byId = new Map(items.flatMap(item => typeof item.id === 'string' ? [[item.id, item] as const] : []));
+          const terminal = isTerminalTurn(turn);
+          const slots = projectionRows ? [...new Map(projectionRows.filter(row => row.turnId === result.turnId && row.itemId).map(row => {
+            const item = byId.get(row.itemId!), kind = item && timelineKind(item);
+            if (!kind) throw new HistoryProjectionMismatch('Indexed native item changed');
+            return [row.itemId!, { itemId: row.itemId!, kind, position: row.ordinal }] as const;
+          })).values()] : terminal ? items.flatMap((item, position) => {
+            if (typeof item.id !== 'string') return [];
+            const kind = timelineKind(item);
+            if (!kind || (['image', 'voice', 'ui'].includes(kind) && item.status !== 'completed' && item.status !== 'failed')) return [];
+            return [{ itemId: item.id, kind, position }];
+          }) : await selectedTimelineSlots(result.turnId, itemIds);
           const known = new Set(slots.map(slot => slot.itemId));
           const itemById = new Map<string, typeof items[number]>();
           const itemIndex = new Map<string, number>();
@@ -2936,7 +4099,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
           });
           // Keep items without an observed start available without claiming a
           // recovered start order.
-          const unrecorded = items.flatMap((item, index) => {
+          const unrecorded = projectionRows || terminal ? [] : items.flatMap((item, index) => {
             if (typeof item.id !== 'string' || known.has(item.id)) return [];
             const kind = timelineKind(item);
             // An in-progress media or UI item in an RPC snapshot has no established start
@@ -2978,7 +4141,9 @@ export async function createPartner(config: Config, credentials: Credentials, de
                 .map((slot, position) => ({ ...slot, position }));
             }
           }
-          const completed = await store.completedChatItems(result.turnId);
+          const completed = projectionRows ? new Set(slots.filter(slot => slot.kind === 'text').map(slot => slot.itemId)) : await selectedCompletedItems(result.turnId, itemIds);
+          const voices = projectionRows ? voiceDispatchesFromTurn(turn) : result.voiceDispatches;
+          const uiItems = projectionRows ? uiDispatchesFromTurn(turn, dependencies.uiPayloadBound) : result.uiDispatches;
           const messages = items.flatMap(item => {
             if (item.type !== 'agentMessage' || typeof item.id !== 'string' || typeof item.text !== 'string' || !item.text.trim()) return [];
             if (turn?.status !== 'completed' && !completed.has(item.id)) return [];
@@ -2989,12 +4154,12 @@ export async function createPartner(config: Config, credentials: Credentials, de
             const sourceIds = slot.kind === 'user' && item ? expandClientId(typeof item.clientId === 'string' ? item.clientId : '') : [];
             const stream = sampledStream?.turnId === result.turnId && sampledStream.id === slot.itemId ? sampledStream : undefined;
             const text = slot.kind === 'text' ? stream?.text ?? (typeof item?.text === 'string' && (turn?.status === 'completed' || completed.has(slot.itemId)) ? item.text : undefined) : undefined;
-            const image = slot.kind === 'image' ? await store.generatedImageForItem(resultOperationId(result.turnId), slot.itemId) : undefined;
+            const image = slot.kind === 'image' ? (await store.scopedGeneratedImageForItem(sessionId, resultOperationId(result.turnId), slot.itemId))?.image : undefined;
             const imageState = slot.kind !== 'image' ? undefined : image ? 'ready' as const
               : item?.status === 'failed' || record(item?.result).isError === true ? 'failed' as const
                 : item && item.status !== 'completed' && isActiveTurn(turn) ? 'preparing' as const : 'unknown' as const;
-            const voice = slot.kind === 'voice' ? result.voiceDispatches.find(value => value.itemId === slot.itemId) : undefined;
-            const ui = slot.kind === 'ui' ? result.uiDispatches?.find(value => value.itemId === slot.itemId) : undefined;
+            const voice = slot.kind === 'voice' ? voices.find(value => value.itemId === slot.itemId) : undefined;
+            const ui = slot.kind === 'ui' ? uiItems?.find(value => value.itemId === slot.itemId) : undefined;
             return { ...slot, sourceIds, ...(text === undefined ? {} : { text, textState: stream ? 'streaming' as const : 'complete' as const }),
               ...(imageState ? { imageState } : {}), ...(image ? { imageId: image.id } : {}), ...(voice ? { voiceId: voice.id } : {}), ...(ui ? { ui: ui.ui } : {}) };
           }));
@@ -3012,24 +4177,26 @@ export async function createPartner(config: Config, credentials: Credentials, de
         revision: result.revision,
         completedMessages: timelines.get(result.turnId)?.messages ?? [],
         timeline: timelines.get(result.turnId)?.entries ?? [],
-        anchorSequence: Math.min(...result.sourceIds.map(id => messagesById.get(id)?.sequence ?? Number.MAX_SAFE_INTEGER)),
-        anchorCreated: messagesById.get(result.sourceIds[0] ?? '')?.created ?? result.completedAt ?? 0,
-        chatStatus: turnStatus(turns.get(result.turnId)),
-        answers: result.status === 'failed' || result.status === 'interrupted' || result.status === 'cancelled' ? [] : result.answers,
+        anchorSequence: projectionRows ? indexedAnchors.get(result.turnId)?.sequence ?? Number.MAX_SAFE_INTEGER
+          : Math.min(...result.sourceIds.map(id => messagesById.get(id)?.sequence ?? Number.MAX_SAFE_INTEGER)),
+        anchorCreated: (projectionRows ? indexedAnchors.get(result.turnId) : messagesById.get(result.sourceIds[0] ?? ''))?.created ?? result.completedAt ?? 0,
+        chatStatus: turnStatus(projectionTurn(result.turnId)),
+        answers: projectionRows || result.status === 'failed' || result.status === 'interrupted' || result.status === 'cancelled' ? [] : result.answers,
         error: result.error,
         status: result.status,
         images: generatedMeta.filter((image) => image.operation_id === resultOperationId(result.turnId) && result.generatedIds.includes(image.id)).map(({ id, name }) => ({ id, name, url: `/api/images/${id}` })),
-        voices: result.voiceDispatches.map(({ id, itemId }) => ({ id, itemId, url: `/api/audio/${id}.mp3` })),
+        voices: projectionRows ? [] : result.voiceDispatches.map(({ id, itemId }) => ({ id, itemId, url: `/api/audio/${id}.mp3` })),
         ...(result.completedAt === undefined ? {} : { completedAt: result.completedAt }),
       }));
-      const unresolved = selected ? [] : await unresolvedMessages();
+      const unresolved = selected ? [] : recentPending ? recentPending.filter(row => !observedInputIds.has(row.id)) : await unresolvedMessages();
       const context = selected ? null : await store.observedContext();
-      const continuity = projectContinuity(selected ? [] : await store.compactBoundaries(), lifecycle);
+      const continuity = projectContinuity(lifecycle);
       const cancellable = activeTurnId ? [activeTurnId] : [];
       const pendingIds = new Set<string>(unresolved.map((message) => message.id));
       for (const intent of pendingStarts.values()) for (const id of intent.ids) pendingIds.add(id);
       for (const intent of pendingSteers) for (const id of intent.ids) pendingIds.add(id);
       for (const intent of rejectedSteers) for (const id of intent.ids) pendingIds.add(id);
+      if (threadId !== sessionId || (recentLive && activeTurnId !== recentActiveTurnId)) throw new Error('Chat projection changed during read');
       return {
         ...page,
         sessionId: threadId,
@@ -3063,7 +4230,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
       catch (error) { if (activeTurnInterruptMismatch(error) || noActiveInterrupt(error)) return { stopped: false }; throw error; }
       turnControllers.get(id)?.abort();
       await eventChain; await restoreUnconsumed(id);
-      if (activeTurnId === id) { activeTurnId = null; activeOperationId = null; }
+      if (activeTurnId === id) activeTurnId = null;
       syncActiveTurn(); drainExternal(); notify(); return { stopped: true };
     },
     submit(id: string, input: string, values: readonly z.infer<typeof imageInputSchema>[] = [], authorize?: () => boolean) {
@@ -3095,7 +4262,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
     },
     async cancel(id: string, authorize?: () => Promise<boolean>) {
       if (authorize && !await authorize()) throw new Error('Unauthorized');
-      const active = activeTurnId && (activeTurnId === id || activeSourceIds(activeTurnId).includes(id) || operationTurn(id)?.id === activeTurnId);
+      const active = activeTurnId && (activeTurnId === id || activeSourceIds(activeTurnId).includes(id));
       // Stop must remain responsive while a start/steer RPC is awaiting its
       // acknowledgement. It is a turn-level control, not another admitted
       // message operation, so it deliberately bypasses the send serializer.
@@ -3105,47 +4272,90 @@ export async function createPartner(config: Config, credentials: Credentials, de
       return task;
     },
     async compact(input?: { sessionId: string; authorize?: () => Promise<boolean> }) {
-      if (pendingHumanAdmissions || compactAdmissionPending || activeTurnId || pendingStarts.size || pendingSteers.length || rejectedSteers.length || recoveryPromise || compacting || lifecycle?.status === 'running') {
+      const busy = () => pendingHumanAdmissions || compactAdmissionPending || activeTurnId || pendingStarts.size || pendingSteers.length || rejectedSteers.length || recoveryPromise || compacting || lifecycle?.status === 'running';
+      if (busy()) {
+        if (input) return { sessionId: input.sessionId, accepted: false };
+        throw new Error('Cannot compact while the conversation is working');
+      }
+      // Let already queued terminal notifications settle before reading the
+      // native excerpt, without waiting for unrelated history backfill.
+      await eventChain;
+      if (busy()) {
         if (input) return { sessionId: input.sessionId, accepted: false };
         throw new Error('Cannot compact while the conversation is working');
       }
       compactAdmissionPending = true;
-      const task = admission.then(async () => {
+      try {
+        // Native excerpt reads may span several bounded pages. Do them outside
+        // the send serializer, then revalidate before starting compaction.
+        await admission;
         if (closing || storageError) throw new Error('Partner is unavailable');
         await eventChain;
-        await refreshBootstrap();
-        if (input?.authorize && !await input.authorize()) throw new Error('Unauthorized');
-        // Revalidate after every asynchronous prerequisite, inside native admission.
-        if (closing || storageError || (input && input.sessionId !== threadId)) throw new Error('Wrong or unavailable session');
-        if (activeTurnId || pendingStarts.size || pendingSteers.length || rejectedSteers.length || recoveryPromise || compacting || lifecycle?.status === 'running') {
+        const session = threadId, version = eventSequence;
+        const verified = await readVerifiedContext?.(CONTEXT_TOKEN_BUDGET, config.codex.context_round_limit);
+        if (!verified || pendingTerminalNotifications || version !== eventSequence
+          || (verified.native && await store.chatSyncGeneration(threadId) !== verified.native.historyId)) {
           if (input) return { sessionId: input.sessionId, accepted: false };
-          throw new Error('Cannot compact while the conversation is working');
+          throw new Error('Compaction context is not ready');
         }
-        startupPending = false;
-        lifecycle = { compactionId: `compact:${randomUUID()}`, status: 'running', startSeq: eventSequence + 1, startedAt: now() };
-        compacting = true;
-        notify();
-        try {
-          await appServer!.call('thread/compact/start', { threadId });
-        } catch (error) {
-          compacting = false;
-          failCompaction();
-          processError('compaction.failed', error);
-          drainExternal(); notify();
-          if (input && error instanceof AppServerInvalidRequestError) return { sessionId: threadId, accepted: false };
-          throw error;
-        }
-        notify();
-        return { sessionId: threadId, accepted: true };
-      });
-      admission = task.then(() => undefined, () => { if (!closing) notify(); });
-      try { return await task; } finally { compactAdmissionPending = false; }
+        const task = admission.then(async () => {
+          if (closing || storageError || pendingTerminalNotifications || version !== eventSequence
+            || (verified.native && await store.chatSyncGeneration(threadId) !== verified.native.historyId)) {
+            if (input) return { sessionId: input.sessionId, accepted: false };
+            throw new Error('Compaction context changed');
+          }
+          await refreshBootstrap(verified, version);
+          if (pendingTerminalNotifications || version !== eventSequence
+            || (verified.native && await store.chatSyncGeneration(threadId) !== verified.native.historyId)) {
+            if (input) return { sessionId: input.sessionId, accepted: false };
+            throw new Error('Compaction context changed');
+          }
+          if (input?.authorize && !await input.authorize()) throw new Error('Unauthorized');
+          if (verified.native && await store.chatSyncGeneration(session) !== verified.native.historyId) {
+            if (input) return { sessionId: input.sessionId, accepted: false };
+            throw new Error('Compaction context changed');
+          }
+          // The generation lookup and authorization can both yield while a
+          // native event arrives. No asynchronous work may follow this fence
+          // before starting compaction.
+          if (closing || storageError || session !== threadId || (input && input.sessionId !== threadId)) throw new Error('Wrong or unavailable session');
+          if (pendingTerminalNotifications || version !== eventSequence || pendingHumanAdmissions || activeTurnId || pendingStarts.size
+            || pendingSteers.length || rejectedSteers.length || recoveryPromise || compacting || lifecycle?.status === 'running') {
+            if (input) return { sessionId: input.sessionId, accepted: false };
+            throw new Error('Cannot compact while the conversation is working');
+          }
+          startupPending = false;
+          lifecycle = { compactionId: `compact:${randomUUID()}`, status: 'running', startSeq: eventSequence + 1, startedAt: now() };
+          compacting = true;
+          try {
+            const started = appServer!.call('thread/compact/start', { threadId });
+            notify();
+            await started;
+          } catch (error) {
+            compacting = false;
+            failCompaction();
+            processError('compaction.failed', error);
+            drainExternal(); notify();
+            if (input && error instanceof AppServerInvalidRequestError) return { sessionId: threadId, accepted: false };
+            throw error;
+          }
+          notify();
+          return { sessionId: threadId, accepted: true };
+        });
+        admission = task.then(() => undefined, () => { if (!closing) notify(); });
+        return await task;
+      } finally { compactAdmissionPending = false; }
     },
-    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     subscribeChat(listener: (observation: ChatObservation) => void) { chatListeners.add(listener); return () => { chatListeners.delete(listener); }; },
+    subscribeActiveImageRecovery(listener: (turnId: string, pending: boolean, needsOrder: boolean) => void) {
+      activeImageRecoveryListeners.add(listener);
+      if (activeTurnId && (imageVerification || pendingImages.size || imageOverflow)) listener(activeTurnId, true, false);
+      return () => { activeImageRecoveryListeners.delete(listener); };
+    },
     close() {
       if (closePromise) return closePromise;
       closing = true;
+      historyAbort.abort();
       const mediaClose = disableMedia();
       barkAbort.abort();
       streaming = undefined; completedReply = undefined; completedStreamItems.clear();
@@ -3169,12 +4379,15 @@ export async function createPartner(config: Config, credentials: Credentials, de
         await inputAdmission;
         await admission;
         await eventChain;
+        await settleHistoryTasks();
         await mediaWork.catch(() => undefined);
         await mediaCleanup;
         await Promise.allSettled([...barkTasks]);
-        listeners.clear();
         chatListeners.clear();
         historyListeners.clear();
+        generationFences.clear();
+        indexedItemListeners.clear();
+        activeImageRecoveryListeners.clear();
         try { await store.close(); }
         catch (error) { closeError ??= error; }
         try { stickers.close(); }
@@ -3184,6 +4397,125 @@ export async function createPartner(config: Config, credentials: Credentials, de
       return closePromise;
     },
   };
+  recoverActiveImages = async () => {
+    const session = threadId, turnId = activeTurnId, historyId = mediaHistoryId, owner = mediaPublisher?.generation ?? '', version = mediaEventSequence;
+    if (!turnId || !isActiveTurn(turns.get(turnId))) return;
+    const current = () => !closing && threadId === session && activeTurnId === turnId && isActiveTurn(turns.get(turnId))
+      && mediaHistoryId === historyId && (mediaPublisher?.generation ?? '') === owner && mediaEventSequence === version;
+    const latest = await readNativeTurnPage(undefined, 'desc', 'notLoaded', historyAbort.signal);
+    if (!current() || latest.turn?.id !== turnId || !latest.backwardsCursor) throw new HistoryScanMismatch('Active image frontier changed');
+    let cursor: string | undefined;
+    do {
+      if (!current()) throw new HistoryScanMismatch('Active image frontier changed');
+      const page = await readNativeItemPage(turnId, cursor, 'asc', historyAbort.signal);
+      if (!current()) throw new HistoryScanMismatch('Active image frontier changed');
+      for (const item of page.items) {
+        if (!current()) throw new HistoryScanMismatch('Active image frontier changed');
+        if (item.type === 'imageGeneration' || (item.type === 'mcpToolCall' && item.server === 'companion' && item.tool === 'send_sticker')) {
+          await applyVerifiedImage(session, turnId, item, current);
+        }
+      }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    if (!current()) throw new HistoryScanMismatch('Active image frontier changed');
+  };
+  let mediaScanTask: Promise<void> | undefined;
+  let mediaScanRequested = false;
+  let repairFenceReleases: Array<() => void> | undefined;
+  const releaseRepairFences = () => {
+    const releases = repairFenceReleases; repairFenceReleases = undefined;
+    for (const release of releases ?? []) release();
+  };
+  requestMediaScan = () => {
+    if (closing) return;
+    mediaScanRequested = true;
+    if (mediaScanTask) return;
+    let resolveBoundary!: () => void;
+    const boundary = new Promise<void>(resolve => { resolveBoundary = resolve; });
+    mediaBoundaryPending = boundary;
+    const boundaryChecked = () => {
+      if (mediaBoundaryPending === boundary) mediaBoundaryPending = undefined;
+      resolveBoundary();
+    };
+    const task = (async () => {
+      let restart = false;
+      while (mediaScanRequested && !closing) {
+        mediaScanRequested = false;
+        const session = threadId, generation = mediaHistoryId, version = mediaEventSequence;
+        try {
+          await eventChain;
+          if (closing || session !== threadId || generation !== mediaHistoryId) return;
+          partner.historyMediaScanning();
+          const repair = confirmedNativeRepair; confirmedNativeRepair = undefined;
+          if (repair && repair.session === session && repair.generation === generation && repair.version === mediaEventSequence) throw new NativeMediaHistoryChanged();
+          await scanNativeMedia(partner, session, generation, historyAbort.signal, restart, boundaryChecked);
+          releaseRepairFences();
+          restart = false;
+        } catch (error) {
+          boundaryChecked();
+          if (closing || historyAbort.signal.aborted) return;
+          if (error instanceof HistoryScanMismatch && error.message === 'Media scan changed' && mediaEventSequence !== version) {
+            restart = true; mediaScanRequested = true; continue;
+          }
+          if (error instanceof NativeMediaHistoryChanged) {
+            // Invalidate any in-flight compact excerpt before its file write.
+            eventSequence++;
+            let replaced = false;
+            try {
+              // Both owners lose publishing authority before the CAS. Start
+              // revocation before awaiting either owner so neither can keep
+              // serving the known stale scope while the other drains.
+              const revoke = partner.historyMediaInvalidate();
+              const fences = repairFenceReleases ? [] : [...generationFences].map(fence => fence(session, generation));
+              const results = await Promise.allSettled([revoke, ...fences]);
+              if (!repairFenceReleases) repairFenceReleases = results.slice(1).flatMap(result => result.status === 'fulfilled' ? [result.value as () => void] : []);
+              const failed = results.find(result => result.status === 'rejected');
+              if (failed?.status === 'rejected') throw failed.reason;
+              const markerPath = join(paths.managedRoot, 'thread.json');
+              const marker = readFileSync(markerPath, 'utf8');
+              if ((JSON.parse(marker) as { threadId?: string }).threadId !== session) throw new Error('Media session changed');
+              const guard = () => {
+                if (closing || storageError || mediaFaulted || threadId !== session || mediaEventSequence !== version
+                  || mediaPublisher || mediaHistoryId || readFileSync(markerPath, 'utf8') !== marker) throw new HistoryScanMismatch('Media scan changed');
+              };
+              const next = await store.replaceChatSyncGeneration(session, generation, guard);
+              replaced = true;
+              await partner.historyMediaPrepare(next);
+              restart = false; mediaScanRequested = true;
+              releaseRepairFences();
+            } catch (repairError) {
+              // The old owner can verify again, but its publication is not
+              // rebound and old sync stays fenced until verification succeeds.
+              if (!replaced && !closing && threadId === session && !mediaPublisher && !mediaHistoryId) {
+                await partner.historyMediaPrepare(generation).catch(error => processError('media.repair_failed', error));
+              }
+              if (repairError instanceof HistoryScanMismatch && repairError.message === 'Media scan changed' && mediaEventSequence !== version) {
+                restart = true; mediaScanRequested = true;
+              } else processError('media.repair_failed', repairError);
+            }
+            if (mediaScanRequested) continue;
+            return;
+          }
+          processError('media.scan_failed', error);
+          return;
+        }
+      }
+    })();
+    mediaScanTask = task;
+    partner.historyTrack(task);
+    void task.finally(() => {
+      boundaryChecked();
+      if (mediaScanTask === task) mediaScanTask = undefined;
+      if (mediaScanRequested && !closing) requestMediaScan?.();
+    });
+  };
+  partner.subscribeHistory(turnId => {
+    requestMediaScan?.();
+    const context = (async () => { await eventChain; await partner.historyRefreshContext(true); })();
+    partner.historyTrack(context); void context.catch(() => {});
+  });
+  await startNative();
+  return partner;
 }
 
 export type Partner = Awaited<ReturnType<typeof createPartner>>;

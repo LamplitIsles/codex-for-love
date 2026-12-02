@@ -3,9 +3,7 @@ import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { once } from 'node:events';
 import { Store } from '../runtime/store.ts';
-import { createWebServer } from './web-server.ts';
 import { fixture, eventually } from './fixture.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { visibleHistoryPage } from '../runtime/partner.ts';
@@ -93,34 +91,20 @@ test('history pages and bounded change batches retain stable ordering and restar
   } finally { await store.close(); await f.close(); }
 });
 
-test('HTTP refresh returns native turn, steering and turn-level interruption changes', async () => {
-  const f = await fixture(); const partner = await f.createPartner();
-  const app = createWebServer(partner, join(f.directory, 'assets'));
-  app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
-  const url = `http://127.0.0.1:${(app.server.address() as { port: number }).port}/api/session`;
+test('incremental refresh reads only changed source metadata', async () => {
+  const f = await fixture();
+  let partner: Awaited<ReturnType<typeof f.createPartner>> | undefined;
+  const original = Store.prototype.allMessages;
   try {
-    const initial = await (await fetch(url)).json() as { cursor: number };
-    await f.holdProvider(true);
-    const first = randomUUID(); const steering = randomUUID();
-    await partner.submit(first, 'one');
-    await eventually(async () => (await partner.snapshot()).typing);
-    await partner.submit(steering, 'two');
-    const pending = await (await fetch(`${url}?after=${initial.cursor}`)).json() as { cursor: number; messages: { id: string; delivery: string }[]; cancellable: string[] };
-    assert.equal(pending.messages.length, 2); assert.equal(pending.cancellable.length, 1); assert.match(pending.cancellable[0]!, /^turn-/);
-    await partner.cancel(pending.cancellable[0]!);
-    const cancelled = await (await fetch(`${url}?after=${pending.cursor}`)).json() as { cursor: number; messages: { id: string; delivery: string }[]; results: { status: string; sourceIds: string[] }[] };
-    assert(cancelled.messages.some((message) => message.id === steering && message.delivery === 'acknowledged'));
-    assert(cancelled.results.some((result) => result.status === 'interrupted' && result.sourceIds.includes(steering)));
-    await f.holdProvider(false);
-    await eventually(async () => !(await partner.snapshot()).typing);
-    const completedId = randomUUID(); await partner.submit(completedId, 'completed');
-    await eventually(async () => (await partner.snapshot()).results?.some((result) => result.sourceIds.includes(completedId) && result.answers.length > 0) === true);
-    const complete = await (await fetch(`${url}?after=${cancelled.cursor}`)).json() as { cursor: number; results: { answers: string[] }[] };
-    assert(complete.results.some((result) => result.answers.length > 0));
-    const unchanged = await (await fetch(`${url}?after=${complete.cursor}`)).json() as { messages: unknown[] };
+    partner = await f.createPartner();
+    const before = await partner.snapshot();
+    const id = randomUUID(); await partner.submit(id, 'synthetic');
+    await eventually(async () => (await partner!.snapshot()).results.some(result => result.sourceIds.includes(id) && result.answers.length > 0));
+    Store.prototype.allMessages = async () => { throw new Error('unexpected full metadata read'); };
+    const changed = await partner.snapshot({ after: before.cursor });
+    assert.ok(changed.messages.some(message => message.id === id));
+    assert.ok(changed.results.some(result => result.sourceIds.includes(id) && result.answers.length > 0));
+    const unchanged = await partner.snapshot({ after: changed.cursor });
     assert.deepEqual(unchanged.messages, []);
-    assert.equal((await fetch(`${url}?before=1&after=1`)).status, 400);
-    assert.equal((await fetch(`${url}?before=-1`)).status, 400);
-    assert.equal((await fetch(`${url}?after=1.5`)).status, 400);
-  } finally { await app.close(); await f.close(); }
+  } finally { Store.prototype.allMessages = original; await partner?.close(); await f.close(); }
 });

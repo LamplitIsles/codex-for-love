@@ -62,6 +62,15 @@ test('legacy timeline slots migrate atomically without losing positions or const
     await store.close();
     const reopened = new Store(path);
     assert.equal((await reopened.timelineSlots('s', 't'))[1]?.kind, 'ui');
+    await reopened.recordTimelineSlot('s', 't', 'later', 'text');
+    await reopened.markChatItemCompleted('t', 'later');
+    await reopened.markChatItemCompleted('other', 'foreign');
+    assert.deepEqual(await reopened.timelineSlots('s', 't', ['later', 'old', 'later', 'missing']), [
+      { itemId: 'old', kind: 'voice', position: 3 }, { itemId: 'later', kind: 'text', position: 5 },
+    ]);
+    assert.deepEqual(await reopened.timelineSlots('s', 't', []), []);
+    assert.deepEqual(await reopened.completedChatItems('t', ['later', 'foreign', 'missing']), new Set(['later']));
+    assert.deepEqual(await reopened.completedChatItems('t', []), new Set());
     await reopened.close();
     const check = new DatabaseSync(path);
     assert.ok(check.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='timeline_test_kind'").get());

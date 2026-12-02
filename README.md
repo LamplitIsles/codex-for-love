@@ -27,7 +27,6 @@ It began when Neil moved his own companion, Shio, from DeepSeek Harness to Codex
 | Browser notifications | After you opt in, an open background Companion page announces a successfully completed reply using only the Partner name and a generic new-message notice |
 | Connection recovery | A foreground Companion reconnects and re-synchronizes after a transient page connection loss while retaining its in-page draft; this is not offline sending, replay, or draft persistence after restart |
 | Local workspace | Keep relationship state, memories, attachments, and generated audio on a machine you control |
-| Session import | Bring an already-compacted DeepSeek Harness conversation into native Codex history without copying credentials or tool logs |
 
 Codex owns execution. CFL owns the companion experience.
 
@@ -107,6 +106,12 @@ at startup; prebuilt browser resources are downloaded independently. See the
 ## Quick start
 
 The CLI supports **Linux x64** and requires Node 24, `curl` and an existing official Codex login. On first startup it downloads the pinned Codex 0.170.0 app-server and code-mode host from Forgejo, verifies the archive and caches the verified files; a valid cache works offline. CFL owns the app-server version contract; Settings select model and Fast; TOML configures other runtime options.
+
+CFL supports paginated native thread history. If an existing thread uses legacy
+history, use the pinned Codex `v0.170.0-cfl.1` executable to inspect it with
+`codex migrate-rollouts --thread <id>`. Migration is a separate explicit
+operation: add `--apply` only when ready to publish the native migration. CFL
+does not run the migration or replace a missing or legacy thread automatically.
 
 ### 1. Check the Codex login
 
@@ -581,7 +586,6 @@ Development and tests must use fresh, test-owned workspaces. Do not point them a
 - [Architecture decision: Codex app-server](docs/adr/0001-codex-app-server.md)
 - [Compaction boundaries](docs/adr/0002-preserve-text-history-with-native-compaction-boundaries.md)
 - [Relationship journal and companion tools](docs/adr/0003-workspace-companion-tools-and-relationship-journal.md)
-- [DSH session migration](docs/dsh-session-migration.md)
 - [Imported source and licenses](docs/IMPORTS.md)
 
 ## License

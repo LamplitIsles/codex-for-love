@@ -90,14 +90,10 @@ The first-run visual is an anonymous bundled placeholder. To replace it, install
 
 ## Companion connection recovery
 
-`/api/events` remains an invalidation stream, not a conversation log or an
-execution transport. It additionally emits a named `heartbeat` event so a
-foreground browser can detect a silent stale connection. On a transient loss,
-the Companion replaces that stream and catches its `/api/session` projection
-up before it enables another submission. Displayed history and an in-page
-draft stay mounted; CFL does not queue offline messages, replay an uncertain
-POST, or persist a draft across an app restart. The Partner's Codex work is
-independent of a browser stream closing.
+The Companion uses the authenticated chat socket to receive the current window
+and updates. A transient connection loss does not cancel the Partner's Codex
+work or cause CFL to replay an uncertain submission. The frontend owns its
+in-page draft and failed-message retry state.
 
 Relationship state is an append-only workspace journal at
 `.lamplit/relationship.jsonl`. The bundled `companion` MCP is its sole runtime
@@ -111,9 +107,7 @@ Lamplit host ecosystem.
 
 This checkout is a local core implementation. It does not perform generic
 session migration, replace an existing Lamplit service, package Docker, or
-perform a deployment cutover. It does include one explicit, one-time import
-for an operator-supplied DSH log after DSH has already compacted it; that
-workflow is described below.
+perform a deployment cutover.
 
 ## Requirements
 
@@ -163,9 +157,8 @@ pnpm --filter @lamplitisles/partner start -- /path/to/partner.toml
 
 The host binds to `127.0.0.1` and prints its URL. `state` and `workspace` are
 resolved relative to the configuration file. Use a fresh workspace for a new
-conversation. To create a candidate from a compacted DSH log, use the
-one-time import command below instead of pointing the normal host at the DSH
-log.
+conversation. In an existing workspace, CFL resumes the Codex thread recorded
+in `.lamplit/thread.json`.
 
 ## Optional Keet ingress
 
@@ -288,74 +281,7 @@ against a live service; stop the old runtime first and retain a database backup.
 pnpm --filter @lamplitisles/partner cli migrate-relationship-journal /path/to/partner.toml
 ```
 
-### One-time DSH session import
-
-Manually compact the selected DSH session, wait for its final user turn to
-complete successfully, and supply the stable session log together with its
-Companion state file and attachment-store root. The converter reads only those
-paths. It does not read a live session, trigger compaction, call a model, switch
-the active session, copy credentials, or modify its sources. Released physical v0 logs (including packed
-text, reasoning and tool-call chunk rows) and logical v3 logs are supported in plain `.jsonl` or
-concatenated `.jsonl.zstd` form. Packed chunk rows are counted and discarded;
-they cannot affect the three migrated semantics.
-
-Inspect the candidate without writing either destination first:
-
-```sh
-pnpm --filter @lamplitisles/partner cli import-session \
-  /path/to/partner.toml /path/to/session.jsonl \
-  /path/to/.dsh/dsh-companion/state.jsonl /path/to/attachments/v1 \
-  /path/to/new-workspace /path/to/dsh/settings.yaml --dry-run
-```
-
-The dry-run reports user and Partner message counts, every completed compact
-boundary, relationship records, referenced images and discarded record kinds,
-plus the reduced user/Partner/compact records. It never prints opaque, tool or
-reasoning payloads. A real conversion
-requires an absent or empty destination and refuses to overwrite any entry:
-
-```sh
-pnpm --filter @lamplitisles/partner cli import-session \
-  /path/to/partner.toml /path/to/session.jsonl \
-  /path/to/.dsh/dsh-companion/state.jsonl /path/to/attachments/v1 \
-  /path/to/new-workspace /path/to/dsh/settings.yaml
-```
-
-The command translates every finalized user and Partner text message and
-completed compact boundary into a native Codex 0.170.0 rollout. A historical
-turn superseded by a later turn may lack `turn/end`; its finalized messages are
-still retained. Official pagination keeps
-the complete visible conversation, while only the newest compact replacement
-and its following messages form active model context. Tool calls, results,
-reasoning, system records and opaque payloads are discarded.
-
-All valid relationship records are imported chronologically into CFL state;
-the latest one becomes current. Referenced images are hash-checked, copied
-byte-for-byte into `<new-workspace>/.lamplit/historical-media/`, and associated
-with their original user messages. The two DSH Companion avatars are decoded
-from the explicit DSH settings file into `<new-workspace>/.lamplit/profile/`;
-TOML stores their workspace-relative paths. Persona remains CFL-owned. Because
-Codex 0.170.0 path resume does not run the SessionStart startup hook, the
-converter places current relationship context directly into the initial active
-history exactly once; later compact hooks refresh it normally.
-
-On success the report identifies the native thread, rollout and workspace.
-Point `workspace` at that candidate only during a later explicit cutover. If
-app-server registration has begun when an unexpected failure occurs, inspect or
-remove the reported isolated candidate and retry with a new destination; the
-command does not claim rollback. All automated checks use temporary state and a
-fake or loopback provider.
-
-Run the isolated fixture suite with `pnpm test`. The pinned-runtime import
-check additionally requires the Codex 0.170.0 app-server executable and still uses
-only a loopback Responses provider:
-
-```sh
-CODEX_PATCHED_CODEX=/absolute/path/to/codex \
-  pnpm --filter @lamplitisles/partner test:real-import
-```
-
-The broader SDK probe uses the same isolation rules:
+The SDK probe uses isolated fixtures:
 
 ```sh
 pnpm --filter @lamplitisles/partner test:real-sdk
@@ -480,12 +406,14 @@ that, only transcript-relevant completed items update the affected turn; the
 completed-turn event always performs final authoritative reconciliation. A
 transient event/projection inconsistency is logged with a bounded diagnostic
 category and does not make the Partner unavailable. `storageError` means CFL
-could not durably persist its own SQLite or required attachment state. Browser snapshots read
-that projection plus the requested local message page, while the SSE endpoint
-remains an invalidation stream rather than an execution journal:
+could not durably persist its own SQLite or required attachment state. On CFL, Web and ETOS read history from their local LiveStore replicas. The
+Chord socket handles sending, stopping, delivery receipts, and live turn
+updates. CFL sets `view.before` to `null`. An older script that calls
+`historySync` receives a standard error frame whose text is
+`Unsupported operation: historySync`; the pinned `openChat` client masks
+that text and exposes its generic request error instead. History paging on
+other Chord hosts follows each host's contract.
 
-- `GET /api/session` reads the current projection; `before` loads older pages
-  and `after` reads bounded changes.
 - `POST /api/cancel` interrupts the active official turn. If a submitted input
   has not been acknowledged by official history, its outcome remains unknown;
   it is never silently retried.
@@ -494,17 +422,9 @@ remains an invalidation stream rather than an execution journal:
   the request; completion or failure arrives through the session lifecycle.
   There is no application-imposed completion timeout. A later projection
   refresh failure does not restore an accepted `/compact` command.
-- `GET /api/events` invalidates the projection for browser refresh.
-
-The session response keeps user inputs and turn replies separate. `messages`
-contains input identity, source text/images, turn association, delivery state
-and any local attachment error; `results` contains the canonical turn answer,
-generated images and official execution status/error once per turn. A turn
-with several inputs therefore has one reply, not one copied reply per input.
-Official failed/interrupted outcomes are read from Codex history/events rather
-than copied into every input. SQLite retains source-segment and attachment
-metadata and application-owned facts; historic unresolved records are not
-migrated or deleted here.
+Official failed/interrupted outcomes are read from Codex history and events.
+SQLite retains source-segment and attachment metadata and application-owned
+facts; historic unresolved records are not migrated or deleted here.
 
 Human messages use the shared chat socket. CFL steers an active turn immediately;
 a matching official history item is required for a submitted receipt. A definite
@@ -550,13 +470,19 @@ review.
 
 ## Context boundaries and compaction
 
+CFL reads recent native turn and item pages directly from Codex when preparing
+compaction excerpts. It selects the recent complete text exchanges without
+building a separate SQLite text-role history index.
+
 The host creates one owned `SessionStart` hook with matcher `startup|compact`,
 discovers its official hash through `hooks/list`, and trusts only that exact
 project declaration through `config/batchWrite`. The startup hook injects
 current relationship state once for a new context. The compact hook injects
 refreshed state plus the newest complete conversational rounds, capped at
-`codex.context_round_limit` rounds (10 by default) and a 4,000-token soft
-budget. Tool calls, reasoning output and non-text image payloads are excluded,
+`codex.context_round_limit` rounds (10 by default) and an estimated 4,000-token
+budget. If the newest round alone exceeds the budget, the excerpt marks the
+truncation and retains the recent original text from both sides within it.
+Tool calls, reasoning output and non-text image payloads are excluded,
 while text from a mixed text/image user message is retained; role labels
 identify historical excerpts as evidence, not new requests. CFL consolidates
 its own release-path hook declarations to one hook; unrelated operator hooks
@@ -589,21 +515,13 @@ identity is unchanged. With local compaction disabled, upstream routing remains
 active; remote-v2 does not consume `compact_prompt`, so a configured compaction
 file together with `local_compaction = false` is rejected.
 
-An imported candidate uses the same owned hook declaration. Codex 0.164.0 path
-resume does not execute the SessionStart startup hook, so conversion writes the
-current relationship state once into active history and marks startup bootstrap
-complete. The imported checkpoint is already in official history. A later
-ordinary resume repeats neither relationship state nor the checkpoint.
-
 ## Scope and safety
 
 Use a test persona such as Mica and a fresh application workspace for local
 acceptance. Never copy the real Codex home or conversation into this
-repository, and never send an external message as a test. The one-time DSH
-import is limited to a user-supplied, already-compacted released physical v0 or logical v3 log;
-generic
-migration, existing Lamplit services, Docker packaging, deployment cutover
-and crash-recovery fault testing are outside this core.
+repository, and never send an external message as a test. Generic migration,
+existing Lamplit services, Docker packaging, deployment cutover and
+crash-recovery fault testing are outside this core.
 
 Source provenance and retained upstream licenses are recorded in
 [`IMPORTS.md`](IMPORTS.md). The ownership decision is recorded in

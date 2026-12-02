@@ -109,7 +109,7 @@ test('HTTP uploads update appearance and native snapshots without restart or mes
     response = await upload('landscape',Buffer.from('bad')); assert.equal(response.status,400);
     response = await upload('unknown'); assert.equal(response.status,400);
     response = await upload('portrait',Buffer.alloc(MAX_BACKGROUND_BYTES+1)); assert.equal(response.status,413);
-    let notifications = 0; const off = partner.subscribe(()=>notifications++);
+    let notifications = 0; const off = partner.subscribeChat(()=>notifications++);
     response = await upload('landscape');
     assert.equal(response.status,200); assert.deepEqual(await response.json(),{landscape:true,portrait:false});
     assert.equal(notifications,1); off();

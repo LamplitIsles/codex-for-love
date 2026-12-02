@@ -1,4 +1,3 @@
-import { olderMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -9,6 +8,7 @@ import { openChat } from '@lamplit/contracts/client';
 import type { ChatView } from '@lamplit/contracts';
 import { textVoiceHost } from './text-voice-acceptance-host.ts';
 import { eventually } from './fixture.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 test('sentence controls exercise native ingress, held execution, privacy, session and terminal truth', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cfl-sentence-controls-'));
@@ -26,13 +26,16 @@ test('sentence controls exercise native ingress, held execution, privacy, sessio
     assert.equal(response.status, 200, await response.clone().text()); return response.json();
   };
   const privateSentinel = 'CFL_REASONING_PRIVATE_SENTINEL';
+  const reader = await nativeSyncReader(host.currentPartner());
+  let readerOpen = true;
   try {
-    await eventually(async () => !!view?.before);
+    await eventually(async () => !!view);
+    assert.equal(view!.before, null);
     assert.equal(JSON.stringify(view).includes(privateSentinel), false);
     assert.equal(view!.messages.some(m => m.thinking), false);
-    const older = await olderMessages(client, view!.before!, view!.sessionId);
-    assert.ok(older.messages.some(m => m.text === '更早第一行。\n更早第二行。'), 'one real older page reaches the approved older marker');
-    assert.equal(JSON.stringify(older).includes(privateSentinel), false);
+    await eventually(async () => reader.rows().some(row => row.messageId === 'seed-answer-0'));
+    assert.equal(reader.rows().filter(row => row.messageId === 'seed-answer-0').map(row => row.text).join(''), '更早第一行。\n更早第二行。');
+    assert.equal(JSON.stringify(reader.rows()).includes(privateSentinel), false);
     const start = await control('start', 'first\r'); assert.equal(start.held, true);
     // The ordered timeline owns the preview; it must not also appear in the legacy slot.
     await eventually(async () => view?.messages.find(m => m.id === start.itemId)?.text === 'first\r');
@@ -58,8 +61,8 @@ test('sentence controls exercise native ingress, held execution, privacy, sessio
     assert.deepEqual(view!.messages.find(m => m.id === id), advanced);
     assert.equal(view!.streamingReply, undefined);
     const completed = await control('complete', 'first\r\nsecond final'); assert.equal(completed.completed, true); assert.equal(completed.held, false);
-    await eventually(async () => !!view?.messages.some(m => m.id === id && m.textState === 'complete' && m.text === 'first\r\nsecond final') && view.activeTurnId === null);
-    assert.equal(view!.messages.filter(m => m.id === id).length, 1);
+    await eventually(async () => view?.activeTurnId === null && observed.some(value => value.messages.some(m => m.id === id && m.textState === 'complete' && m.text === 'first\r\nsecond final')));
+    assert.ok(observed.filter(value => value.messages.some(m => m.id === id && m.textState === 'complete')).every(value => value.messages.filter(m => m.id === id).length === 1));
     assert.equal(view!.streamingReply, undefined);
     const current = JSON.parse(await readFile(join(root, 'native-current.json'), 'utf8'));
     assert.ok(JSON.stringify(current.native).includes(privateSentinel), 'sentinel really exists in official native reasoning');
@@ -73,8 +76,10 @@ test('sentence controls exercise native ingress, held execution, privacy, sessio
       await control(terminal);
       await eventually(async () => !!view && !view.streamingReply && view.activeTurnId === null && !view.messages.some(m => m.textState === 'streaming'));
       assert.equal(view!.messages.some(m => m.id === attempt.itemId || m.text === `temporary ${terminal}`), false);
-      assert.ok(view!.messages.some(m => m.text === (terminal === 'stop' ? '已停止回复' : '回复失败')));
+      await eventually(async () => reader.rows().some(row => row.turnId === attempt.generationId && row.role === 'notice'
+        && row.text === (terminal === 'stop' ? '已停止回复' : '回复失败')));
     }
+    await reader.close(); readerOpen = false;
     const session = view!.sessionId; const oldSocket = socket!; const replacement = await control('session');
     assert.notEqual(replacement.sessionId, session);
     await eventually(async () => oldSocket.readyState === WS.CLOSED);
@@ -84,7 +89,7 @@ test('sentence controls exercise native ingress, held execution, privacy, sessio
     const fresh = await control('start', 'fresh session line\n');
     await eventually(async () => view?.messages.some(m => m.id === fresh.itemId && m.text === 'fresh session line\n') === true);
     await control('complete', 'fresh session line\n');
-    await eventually(async () => view?.messages.some(m => m.id === fresh.itemId && m.textState === 'complete') === true);
+    await eventually(async () => observed.some(value => value.sessionId === replacement.sessionId && value.messages.some(m => m.id === fresh.itemId && m.textState === 'complete')));
     const priorSocket = socket!; const immediateSession = await control('session');
     await eventually(async () => priorSocket.readyState === WS.CLOSED);
     client.close(); view = undefined;
@@ -94,34 +99,36 @@ test('sentence controls exercise native ingress, held execution, privacy, sessio
     await eventually(async () => !!view && view.sessionId === immediateSession.sessionId && view.messages.some(m => m.id === immediate.itemId && m.text === 'immediate line\n'));
     assert.equal(view!.messages.some(m => m.text === 'fresh session line\n'), false);
     await control('complete', 'immediate line\n');
-    await eventually(async () => view?.messages.some(m => m.id === immediate.itemId && m.textState === 'complete') === true);
+    await eventually(async () => observed.some(value => value.sessionId === immediateSession.sessionId && value.messages.some(m => m.id === immediate.itemId && m.textState === 'complete')));
     const replacedSocket = socket!; const reset = await control('reset');
     assert.notEqual(reset.sessionId, immediateSession.sessionId);
     await eventually(async () => replacedSocket.readyState === WS.CLOSED);
     client.close(); view = undefined; client = await connect();
-    await eventually(async () => !!view && view.sessionId === reset.sessionId && !!view.before);
+    await eventually(async () => !!view && view.sessionId === reset.sessionId);
+    assert.equal(view!.before, null);
     assert.equal(view!.messages.some(m => m.id === immediate.itemId || m.text === 'immediate line\n'), false);
     const afterReset = await control('start', 'reset line\n');
     await eventually(async () => view?.messages.some(m => m.id === afterReset.itemId && m.text === 'reset line\n') === true);
     await control('complete', 'reset line\n');
-    await eventually(async () => view?.messages.some(m => m.id === afterReset.itemId && m.textState === 'complete') === true);
+    await eventually(async () => observed.some(value => value.sessionId === reset.sessionId && value.messages.some(m => m.id === afterReset.itemId && m.textState === 'complete')));
     for (const observation of observed) {
       assert.equal(JSON.stringify(observation).includes(privateSentinel), false);
       assert.equal(observation.messages.some(m => m.thinking), false);
       assert.ok(observation.messages.filter(m => m.textState === 'streaming').length <= 1);
       assert.equal(new Set(observation.messages.map(m => m.id)).size, observation.messages.length);
     }
-  } finally { client.close(); await host.close(); await rm(root, { recursive: true, force: true }); }
+  } finally { client.close(); if (readerOpen) await reader.close(); await host.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('text and voice control reset replaces the partner and leaves a usable public chat', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cfl-text-voice-reset-'));
   const host = await textVoiceHost(root);
   let view: ChatView | undefined;
+  const observed: ChatView[] = [];
   let socket: WS | undefined;
   const connect = () => {
     socket = new WS(host.origin.replace('http:', 'ws:') + '/api/chat/socket', { headers: { cookie: 'native-test-owner=1', origin: host.origin } });
-    return openChat(socket as unknown as WebSocket, value => { view = value; }, () => {});
+    return openChat(socket as unknown as WebSocket, value => { view = value; observed.push(value); }, () => {});
   };
   const control = async (action: string) => {
     const response = await fetch(host.controlUrl, { method: 'POST', body: JSON.stringify({ action }) });
@@ -136,7 +143,7 @@ test('text and voice control reset replaces the partner and leaves a usable publ
     await client.submit({ operationId: crypto.randomUUID(), text: 'before fixture reset' }).catch(() => {});
     await eventually(async () => view?.messages.some(m => m.text === 'before fixture reset') === true);
     await control('complete');
-    await eventually(async () => view?.messages.some(m => m.text === '完整回复' && m.textState === 'complete') === true);
+    await eventually(async () => observed.some(value => value.messages.some(m => m.text === '完整回复' && m.textState === 'complete')));
     const oldSocket = socket!; const reset = await control('reset');
     assert.equal(reset.executions, 0); assert.deepEqual(reset.takes, []);
     await eventually(async () => oldSocket.readyState === WS.CLOSED);

@@ -8,6 +8,14 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { readRelationshipJournal } from '../runtime/relationship-journal.ts';
+import { Store } from '../runtime/store.ts';
+import { importLegacyPhotos } from '../runtime/photo-index.ts';
+import { partnerPaths } from '../runtime/storage-paths.ts';
+
+async function publishFixturePhotos(workspace: string) {
+  const paths = partnerPaths(workspace), store = new Store(paths.database);
+  try { await importLegacyPhotos(store, paths.database, paths.conversationImages); } finally { await store.close(); }
+}
 
 test('Companion MCP serves bounded journal tools over stdio', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'companion-mcp-'));
@@ -23,6 +31,7 @@ test('Companion MCP serves bounded journal tools over stdio', async () => {
   await mkdir(join(workspace, '.lamplit'), { recursive: true }); await mkdir(join(workspace, 'images'), { recursive: true });
   for (const image of images) await writeFile(image.path, 'test');
   await writeFile(join(workspace, '.lamplit', 'conversation-images.json'), JSON.stringify(images));
+  await publishFixturePhotos(workspace);
   const client = new Client({ name: 'test', version: '1.0.0' });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [script, workspace], stderr: 'ignore' }));
   try {
@@ -96,9 +105,13 @@ test('Companion returns the existing Voice projection for cached ElevenLabs audi
 test('separate Companion MCP processes serialize concurrent journal updates', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'companion-mcp-concurrent-'));
   const script = fileURLToPath(new URL('../runtime/companion-mcp.ts', import.meta.url));
-  const connect = async () => { const client = new Client({ name: 'test', version: '1.0.0' }); await client.connect(new StdioClientTransport({ command: process.execPath, args: [script, workspace], stderr: 'ignore' })); return client; };
-  const [first, second] = await Promise.all([connect(), connect()]);
+  const first = new Client({ name: 'test', version: '1.0.0' }), second = new Client({ name: 'test', version: '1.0.0' });
+  const transports = [first, second].map(() => new StdioClientTransport({ command: process.execPath, args: [script, workspace], stderr: 'pipe' }));
+  let stderr = '';
+  for (const transport of transports) transport.stderr?.on('data', chunk => { stderr += String(chunk); });
   try {
+    try { await Promise.all([first.connect(transports[0]!), second.connect(transports[1]!)]); }
+    catch (error) { throw new Error(`Companion startup failed: ${stderr}`, { cause: error }); }
     await Promise.all([
       first.callTool({ name: 'update_relationship', arguments: { mood: { value: 'bright', reason: 'first' } } }),
       second.callTool({ name: 'set_signature', arguments: { signature: 'Mica', reason: 'second' } }),
@@ -150,6 +163,7 @@ test('Companion discovers bounded packs, keeps Agent favorites separate and retu
     const imageId = createHash('sha256').update('test-owned-chat-image').digest('hex');
     const imagePath = join(workspace, 'chat.gif'); await writeFile(imagePath, bytes);
     await writeFile(join(workspace, '.lamplit', 'conversation-images.json'), JSON.stringify([{ id: imageId, filename: 'chat.gif', path: imagePath, mediaType: 'image/gif', created: Date.now(), origin: 'human', available: true }]));
+    await publishFixturePhotos(workspace);
     const saved = await client.callTool({ name: 'favorite_sticker', arguments: { conversationImageId: imageId, favorite: true, name: '聊天', tags: ['收藏'] } });
     assert.equal(saved.isError, undefined);
     assert.equal((await catalog.listStickers({ participant: 'agent', cursor: null, limit: 10 })).stickers.length, 2);
@@ -161,4 +175,38 @@ test('Companion discovers bounded packs, keeps Agent favorites separate and retu
     assert.equal((await catalog.listStickers({ participant: 'human', cursor: null, limit: 10 })).stickers.length, 0);
     assert.equal((await client.callTool({ name: 'favorite_sticker', arguments: { data: 'bad!', mediaType: 'image/gif', favorite: true, name: 'bad', tags: [] } })).isError, true);
   } finally { await client.close(); catalog.close(); await rm(workspace, { recursive: true, force: true }); }
+});
+
+test('standalone photo favorites retain original-file and content identity checks', async () => {
+  const fs = await import('node:fs/promises');
+  const sharp = (await import('sharp')).default;
+  const workspace = await mkdtemp(join(tmpdir(), 'photo-offline-'));
+  const client = new Client({ name: 'offline-photo-test', version: '1' });
+  try {
+    const root = join(workspace, '.lamplit'), original = join(workspace, 'photo.png');
+    const link = join(workspace, 'link.png'), large = join(workspace, 'large.png');
+    const bytes = await sharp({ create: { width: 1, height: 1, channels: 4, background: '#ff0000' } }).png().toBuffer();
+    await mkdir(root, { recursive: true }); await writeFile(original, bytes); await fs.symlink(original, link);
+    const largeFile = await fs.open(large, 'w'); try { await largeFile.truncate(5 * 1024 * 1024 + 1); } finally { await largeFile.close(); }
+    const ids = ['valid', 'symlink', 'large'].map(value => createHash('sha256').update(value).digest('hex'));
+    await writeFile(join(root, 'conversation-images.json'), JSON.stringify([original, link, large].map((path, index) => ({
+      id: ids[index], filename: `fixture-${index}.png`, path, mediaType: 'image/png', created: 10 - index, origin: 'historical', available: true,
+    }))));
+    await publishFixturePhotos(workspace);
+    const script = fileURLToPath(new URL('../runtime/companion-mcp.ts', import.meta.url));
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script, workspace], stderr: 'ignore' }));
+    const favorite = (conversationImageId: string) => client.callTool({ name: 'favorite_sticker', arguments: { conversationImageId, favorite: true, name: 'fixture', tags: [] } });
+    const listed = await client.callTool({ name: 'list_photos', arguments: {} }) as { content: Array<{ text: string }> };
+    assert.equal((JSON.parse(listed.content[0]!.text) as { images: unknown[] }).images.length, 3);
+    const accepted = await favorite(ids[0]!) as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(accepted.isError, undefined);
+    const value = JSON.parse(accepted.content[0]!.text) as { sticker: { id: string; version: string } };
+    assert.equal(value.sticker.id, `chat_${ids[0]}`);
+    assert.equal(value.sticker.version, createHash('sha256').update(bytes).digest('hex'));
+    assert.equal((await favorite(ids[1]!)).isError, true);
+    assert.equal((await favorite(ids[2]!)).isError, true);
+    const changed = await sharp({ create: { width: 1, height: 1, channels: 4, background: '#0000ff' } }).png().toBuffer();
+    await writeFile(original, changed);
+    assert.equal((await favorite(ids[0]!)).isError, true, 'same catalogue identity cannot silently change its original bytes');
+  } finally { try { await client.close(); } finally { await rm(workspace, { recursive: true, force: true }); } }
 });

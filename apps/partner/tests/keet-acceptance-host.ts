@@ -41,7 +41,7 @@ export async function keetAcceptanceHost(assets: string, evidence?: string) {
     f.config.keet = { endpoint: `http://127.0.0.1:${(kfa.address() as { port: number }).port}` };
     f.credentials.keet = 'owned-test-kfa';
     await writeControl(); partner = await f.createPartner({ now: () => clock });
-    off = partner.subscribe(() => { for (const listener of listeners) listener(); });
+    off = partner.subscribeChat(() => { for (const listener of listeners) listener(); });
     for (const listener of listeners) listener();
   }
   await start();

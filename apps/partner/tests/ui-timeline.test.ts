@@ -1,4 +1,3 @@
-import { olderMessages, startMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
@@ -6,6 +5,8 @@ import { test } from 'node:test';
 import { createCodexChatBackend } from '../runtime/chat.ts';
 import { visibleHistoryPage } from '../runtime/partner.ts';
 import { fixture, eventually } from './fixture.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
+import type { ChatMessage } from '@lamplit/contracts';
 
 // This seam tests host projection, not the unreleased App's A2UI validation.
 const bound = (value: unknown) => value === null ? {} : structuredClone(value);
@@ -18,12 +19,10 @@ const uiItem = (id: string, ui: unknown, extra: Record<string, unknown> = {}) =>
 const uiId = (turn: string, id: string) => `ui:${createHash('sha256').update(JSON.stringify([turn, id])).digest('hex')}`;
 const uiValue = (message: unknown) => (message as { ui?: unknown }).ui;
 
-async function allMessages(backend: ReturnType<typeof createCodexChatBackend>) {
-  await startMessages(backend);
-  const view = await backend.read(); let messages = [...view.messages], before = view.before;
-  while (before) { const page = await olderMessages(backend, before); assert.ok(page.messages.length <= 128); messages = [...page.messages, ...messages]; before = page.before; }
-  return messages;
-}
+const allMessages = (reader: Awaited<ReturnType<typeof nativeSyncReader>>) => reader.rows().map(row => ({
+  id: row.messageId, role: row.role, text: row.text, createdAt: row.createdAt,
+  turnId: row.turnId, operationId: row.operationId, ...JSON.parse(row.renderJson),
+}) as ChatMessage);
 
 test('native window counts each UI when choosing its page boundary', () => {
   const messages = Array.from({ length: 20 }, (_, i) => ({ id: `input-${i}`, sequence: i + 1, revision: i + 1, created: i + 1 }));
@@ -37,6 +36,7 @@ test('native window counts each UI when choosing its page boundary', () => {
 test('fake native history projects ordered independent UI through pages and restart', async () => {
   const f = await fixture();
   const turnId = 'mixed-turn';
+  const sharedSurface = { version: '1.0', createSurface: { surfaceId: 'fixture-shared' } };
   const mixed = { id: turnId, status: 'completed', startedAt: 1700000000, items: [
     { type: 'userMessage', id: 'human', clientId: 'input', content: [{ type: 'text', text: 'input' }] },
     { type: 'agentMessage', id: 'text-before', text: 'before', phase: 'commentary' },
@@ -44,7 +44,9 @@ test('fake native history projects ordered independent UI through pages and rest
     uiItem('ui-oversized', null, { result: { content: [{ type: 'text', text: 'PRIVATE_OVERSIZED'.repeat(9000) }] } }),
     uiItem('failed', surface('failed'), { status: 'failed' }),
     uiItem('pending', surface('pending'), { status: 'inProgress' }),
-    uiItem('duplicate', surface('duplicate')), uiItem('duplicate', surface('duplicate')),
+    uiItem('duplicate', surface('old')), uiItem('between', surface('between')),
+    uiItem('duplicate', surface('latest')),
+    uiItem('shared-a', sharedSurface), uiItem('shared-b', sharedSurface),
     { type: 'mcpToolCall', id: 'voice', server: 'companion', tool: 'send_voice', status: 'completed', arguments: {}, result: { content: [{ type: 'text', text: JSON.stringify({ kind: 'voice', audioId: 'a'.repeat(64) }) }] } },
     ...Array.from({ length: 35 }, (_, i) => uiItem(`ui-many-${i}`, surface(`many-${i}`))),
     uiItem('ui-last', surface('three')),
@@ -55,22 +57,34 @@ test('fake native history projects ordered independent UI through pages and rest
     { type: 'agentMessage', id: `answer-${i}`, text: `answer ${i}`, phase: 'final_answer' },
   ] }))];
   await writeFile(f.appServer.env.FAKE_SERVER_STATE!, JSON.stringify({ threadId: 'thread-fake', next: 100, turns }));
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   try {
     let previous: unknown;
-    let retained: { cursor: string; page: unknown } | undefined;
     for (let restart = 0; restart < 2; restart++) {
       const partner = await f.createPartner({ uiPayloadBound: bound });
-      const backend = createCodexChatBackend(partner);
-      await startMessages(backend);
-      const initial = await backend.read();
-      assert.ok(initial.before);
-      if (retained) assert.deepEqual(await olderMessages(backend, retained.cursor), retained.page);
-      else retained = { cursor: initial.before, page: await olderMessages(backend, initial.before) };
-      const messages = await allMessages(backend), mixedMessages = messages.filter(message => message.turnId === turnId);
+      const firstItems = await partner.historyItemPage(turnId);
+      assert.equal(firstItems.sourceCount, 8); assert.ok(firstItems.nextCursor);
+      const nextItems = await partner.historyItemPage(turnId, firstItems.nextCursor);
+      assert.equal(firstItems.items.at(-1)?.id, 'duplicate');
+      assert.equal(nextItems.items[0]?.id, 'between');
+      const updatedItem = firstItems.items.at(-1)!;
+      const result = updatedItem.result as { content: Array<{ text: string }> };
+      assert.deepEqual(JSON.parse(result.content[0]!.text).ui, surface('latest'));
+      assert.equal([...firstItems.items, ...nextItems.items].filter(item => item.id === 'duplicate').length, 1);
+      reader = await nativeSyncReader(partner);
+      await eventually(async () => ['input', 'text-after', 'input-39'].every(id => allMessages(reader!).some(message => message.id === id))
+        && allMessages(reader!).filter(message => message.turnId === turnId && Object.hasOwn(message, 'ui')).length === 43);
+      const messages = allMessages(reader), mixedMessages = messages.filter(message => message.turnId === turnId);
       assert.equal(new Set(messages.map(message => message.id)).size, messages.length);
-      assert.deepEqual(mixedMessages.map(message => message.id), ['input', 'text-before', uiId(turnId, 'ui-first'), uiId(turnId, 'ui-bad'), uiId(turnId, 'ui-oversized'), mixedMessages[5]!.id, ...Array.from({ length: 35 }, (_, i) => uiId(turnId, `ui-many-${i}`)), uiId(turnId, 'ui-last'), 'text-after']);
-      assert.ok(mixedMessages[5]!.voice);
-      assert.deepEqual(mixedMessages.filter(message => Object.hasOwn(message, 'ui')).map(uiValue), [surface('one'), {}, {}, ...Array.from({ length: 35 }, (_, i) => surface(`many-${i}`)), surface('three')]);
+      assert.deepEqual(mixedMessages.map(message => message.id), ['input', 'text-before', uiId(turnId, 'ui-first'), uiId(turnId, 'ui-bad'), uiId(turnId, 'ui-oversized'),
+        uiId(turnId, 'duplicate'), uiId(turnId, 'between'), uiId(turnId, 'shared-a'), uiId(turnId, 'shared-b'), mixedMessages[9]!.id,
+        ...Array.from({ length: 35 }, (_, i) => uiId(turnId, `ui-many-${i}`)), uiId(turnId, 'ui-last'), 'text-after']);
+      assert.ok(mixedMessages[9]!.voice);
+      assert.deepEqual(mixedMessages.filter(message => Object.hasOwn(message, 'ui')).map(uiValue), [surface('one'), {}, {}, surface('latest'), surface('between'), sharedSurface, sharedSurface,
+        ...Array.from({ length: 35 }, (_, i) => surface(`many-${i}`)), surface('three')]);
+      const updated = mixedMessages.filter(message => message.id === uiId(turnId, 'duplicate'));
+      assert.equal(updated.length, 1);
+      assert.equal(updated[0]!.createdAt, mixedMessages[0]!.createdAt);
       for (const message of mixedMessages.filter(message => Object.hasOwn(message, 'ui'))) {
         assert.equal(message.role, 'agent'); assert.equal(message.text, '');
         for (const key of ['images', 'files', 'voice', 'source', 'imageState', 'textState', 'ends']) assert.equal(Object.hasOwn(message, key), false);
@@ -78,22 +92,26 @@ test('fake native history projects ordered independent UI through pages and rest
       assert.equal(JSON.stringify(messages).includes('PRIVATE_'), false);
       if (previous) assert.deepEqual(messages, previous);
       previous = messages;
+      await reader.close(); reader = undefined;
       await partner.close();
     }
     // The published boundary is now present; malformed UI remains isolated.
     const partner = await f.createPartner();
-    const messages = await allMessages(createCodexChatBackend(partner));
-    assert.equal(messages.filter(message => Object.hasOwn(message, 'ui')).length, 39);
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => allMessages(reader!).filter(message => Object.hasOwn(message, 'ui')).length === 43);
+    const messages = allMessages(reader);
+    assert.equal(messages.filter(message => Object.hasOwn(message, 'ui')).length, 43);
     assert.deepEqual((messages.find(message => message.id === uiId(turnId, 'ui-oversized')) as { ui?: unknown })?.ui, {});
     assert.ok(messages.some(message => message.id === 'text-after'));
-    await partner.close();
-  } finally { await f.close(); }
+    await reader.close(); reader = undefined; await partner.close();
+  } finally { await reader?.close(); await f.close(); }
 });
 
 test('fake live completion invalidates the view and preserves missed-start UI before a later steer', async () => {
   const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true'; f.appServer.env.FAKE_TIMELINE_USER_START = 'true';
   let partner = await f.createPartner({ uiPayloadBound: bound });
   let backend = createCodexChatBackend(partner);
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   const updates: unknown[] = [];
   try {
     const subscription = backend.subscribe(change => updates.push(change));
@@ -116,12 +134,16 @@ test('fake live completion invalidates the view and preserves missed-start UI be
     const steer = crypto.randomUUID(); await partner.submitNativeDelivery({ operationId: steer, text: 'steer' });
     await eventually(async () => await f.consumed(steer));
     await eventually(async () => (await partner.snapshot()).results.some(result => result.sourceIds.includes(steer)));
-    const live = await allMessages(backend);
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => [first, steer, uiId(turnId, 'started-ui'), uiId(turnId, 'missed-ui')].every(id => allMessages(reader!).some(message => message.id === id)));
+    const live = allMessages(reader);
     const relevant = live.filter(message => message.id === first || message.id === steer || Object.hasOwn(message, 'ui')).map(message => message.id);
     assert.deepEqual(relevant, [first, uiId(turnId, 'started-ui'), uiId(turnId, 'missed-ui'), steer]);
-    subscription.close(); await partner.close();
+    subscription.close(); await reader.close(); reader = undefined; await partner.close();
     partner = await f.createPartner({ uiPayloadBound: bound }); backend = createCodexChatBackend(partner);
-    const restored = await allMessages(backend);
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => relevant.every(id => allMessages(reader!).some(message => message.id === id)));
+    const restored = allMessages(reader);
     assert.deepEqual(restored.filter(message => relevant.includes(message.id)).map(message => message.id), relevant);
-  } finally { await partner.close(); await f.close(); }
+  } finally { await reader?.close(); await partner.close(); await f.close(); }
 });

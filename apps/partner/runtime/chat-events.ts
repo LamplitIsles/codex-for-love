@@ -1,4 +1,5 @@
 import { Events, makeSchema, Schema, State } from '@livestore/livestore'
+import { EventSequenceNumber } from '@livestore/common/schema'
 
 const id = Schema.String.check(Schema.isNonEmpty())
 const nullableId = Schema.NullOr(id)
@@ -45,11 +46,14 @@ export const chatRows = State.SQLite.table({
     role: State.SQLite.text(),
     text: State.SQLite.text(),
     renderJson: State.SQLite.text(),
+    // Local writer metadata for looking up this event in the confirmed log.
+    eventSeq: State.SQLite.text(),
   },
   indexes: [{ name: 'chat_rows_order', columns: ['sessionId', 'orderKey', 'segmentIndex'], isUnique: true }],
 })
 
-function row(value: typeof chatSource.schema.Type | typeof replySegmentPublished.schema.Type) {
+function row(value: typeof chatSource.schema.Type | typeof replySegmentPublished.schema.Type,
+  { event }: { event: { seqNum: EventSequenceNumber.Client.Composite } }) {
   const { render, ...data } = value
   const segmentIndex = 'segmentIndex' in data ? data.segmentIndex : -1
   return chatRows.insert({
@@ -57,6 +61,7 @@ function row(value: typeof chatSource.schema.Type | typeof replySegmentPublished
     id: JSON.stringify([data.sessionId, data.messageId, segmentIndex]),
     role: 'role' in data ? data.role : 'agent',
     renderJson: JSON.stringify(render),
+    eventSeq: EventSequenceNumber.Client.toString(event.seqNum),
   })
 }
 

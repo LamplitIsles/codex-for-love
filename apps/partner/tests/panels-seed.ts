@@ -4,7 +4,7 @@ import { Store } from '../runtime/store.ts';
 import { createAlarm } from '../runtime/alarms.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { replaceRelationshipJournal } from '../runtime/relationship-journal.ts';
-import { conversationImageId, writeConversationImages } from '../runtime/conversation-images.ts';
+import { conversationImageId } from '../runtime/conversation-images.ts';
 
 // Values follow the app's frozen acceptance fixture; all paths belong to the caller.
 export const fixtureImage = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAADAAAAAkCAIAAABAJy5dAAABM0lEQVR4nM3OzUrDUBCG4bkO94K4EZEipZQS0zTGNI1Jmv5YrVarorfkBXkB3oxLF4EjNPHMlzIOB57lzMdLJ17mFDq9yJ1CZ37hFOoMp06h86B0CnVHM3Hfn2914C/1wrmsxpoK8k79y4UgS02FXaBBtBTEBrEL5F3dCGKD2AXy45UgNohdoGB8K4gNYhcoTO4EsUHsAkWTtSA2iF2gOL2XZalB3im5fhDXWAP+UpptnEJZ/viXg+OjiuVGHBXF0w7TYdRv/g+V022l3mGYGwVk6TDm5bMaKGg5e7H4+pjsp3ENCjrs+qxWKZYdLKg3AvEp3AIW1I9aaU7BfrGgwXgPvyltvrAgL1WDBfm5GiwoKNVgQeFCDRYUrdRgQfFaDRaUbNRgQelWDRaUvarBgop3NT+e7i4f/0qiDgAAAABJRU5ErkJggg==', 'base64');
@@ -34,7 +34,7 @@ export async function seedPanels(workspace: string, fakeStatePath?: string) {
         items: [{ type: 'userMessage', id: `fixture-item-${i}`, clientId: sourceId, content: [{ type: 'localImage', path: image.path }] }] });
     }
   } finally { await store.close(); }
-  await writeConversationImages(paths.conversationImages, images);
+  await writeFile(paths.conversationImages, JSON.stringify(images));
   if (fakeStatePath) {
     await writeFile(join(paths.managedRoot, 'thread.json'), JSON.stringify({ threadId: 'thread-fake', model: 'gpt-5.6-luna' }));
     await writeFile(fakeStatePath, JSON.stringify({ threadId: 'thread-fake', next: 100, turns }));

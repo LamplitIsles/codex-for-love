@@ -219,18 +219,18 @@ test('retired and missing responses recheck authorization and session after a ra
   const app = createWebServer(partner, join(f.directory, 'assets'), { authorize: (() => authorized) as unknown as () => Promise<boolean> });
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const root = `http://127.0.0.1:${(app.server.address() as { port: number }).port}/api/chat/file-operations/${crypto.randomUUID()}`;
-  const status = partner.fileOperationStatus, snapshot = partner.snapshot;
+  const status = partner.fileOperationStatus, currentSessionId = partner.currentSessionId;
   try {
     partner.fileOperationStatus = async () => { authorized = false; throw new FileOperationRetired(); };
     assert.equal((await fetch(root)).status, 403);
     authorized = true;
-    partner.snapshot = async () => { const value = await snapshot.call(partner); return sessionChanged ? { ...value, sessionId: 'different-session' } : value; };
+    partner.currentSessionId = () => sessionChanged ? 'different-session' : currentSessionId.call(partner);
     partner.fileOperationStatus = async () => { sessionChanged = true; throw new FileOperationNotFound(); };
     assert.equal((await fetch(root)).status, 403);
     sessionChanged = false;
     partner.fileOperationStatus = async () => { sessionChanged = true; return { manifest: { sessionId: 'old', operationId: crypto.randomUUID(), files: [] }, uploaded: [] }; };
     assert.equal((await fetch(root)).status, 403);
-  } finally { partner.fileOperationStatus = status; partner.snapshot = snapshot; await app.close(); await f.close(); }
+  } finally { partner.fileOperationStatus = status; partner.currentSessionId = currentSessionId; await app.close(); await f.close(); }
 });
 
 test('HTTP operation status remains available when intake is disabled or reduced', async () => {

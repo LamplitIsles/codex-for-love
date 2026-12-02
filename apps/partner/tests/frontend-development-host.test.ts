@@ -6,18 +6,32 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openChat } from '@lamplit/contracts/client';
-import { validateA2UISurface, workspaceMediaUrl, type ChatView } from '@lamplit/contracts';
+import { validateA2UISurface, workspaceMediaUrl, type ChatMessage, type ChatView } from '@lamplit/contracts';
 import { eventually } from './fixture.ts';
 import { resetDevelopment, startDevelopment } from './frontend-development-host.ts';
 import { developmentUiDemoTurn } from './frontend-development-ui.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
+
+function materializedMessages(reader: Awaited<ReturnType<typeof nativeSyncReader>>): ChatMessage[] {
+  const messages = new Map<string, ChatMessage>();
+  for (const row of reader.rows()) {
+    const previous = messages.get(row.messageId);
+    if (previous) { previous.text += row.text; continue; }
+    messages.set(row.messageId, { id: row.messageId, role: row.role, text: row.text, operationId: row.operationId,
+      turnId: row.turnId, createdAt: row.createdAt, ...JSON.parse(row.renderJson) } as ChatMessage);
+  }
+  return [...messages.values()];
+}
 
 test('synthetic host persists real HTTP and WebSocket interactions and resets only its own stopped data', { timeout: 30000 }, async () => {
   const parent = await mkdtemp(join(tmpdir(), 'cfl-frontend-dev-'));
   const root = join(parent, 'dev');
   let host: Awaited<ReturnType<typeof startDevelopment>> | undefined;
   let client: Awaited<ReturnType<typeof openChat>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   let view: ChatView | undefined;
   const connect = async () => {
+    reader = await nativeSyncReader(host!.partner);
     client = await openChat(new WebSocket(host!.origin.replace('http', 'ws') + '/api/chat/socket'), v => { view = v; }, () => {});
     return client;
   };
@@ -42,7 +56,8 @@ test('synthetic host persists real HTTP and WebSocket interactions and resets on
       assert.equal((await fetch(host!.origin + '/api/avatars/user')).status, 404);
     };
     await checkAvatar(sampleAvatar);
-    const messages = view!.messages;
+    await eventually(async () => materializedMessages(reader!).length === 22);
+    const messages = materializedMessages(reader!);
     assert.equal(messages.length, 22);
     const surfaces = messages.filter(m => m.ui !== undefined).map(m => validateA2UISurface(m.ui));
     assert.deepEqual(surfaces.map(s => s.createSurface.surfaceId), ['dev-seaside', 'dev-small-moments']);
@@ -98,25 +113,26 @@ test('synthetic host persists real HTTP and WebSocket interactions and resets on
     const reminders = await chat.reminders({ sessionId: input.sessionId });
     assert.deepEqual(new Set(reminders.reminders.map(r => r.schedule.kind)), new Set(['once', 'interval', 'daily', 'weekly']));
     await chat.submit({ operationId: crypto.randomUUID(), text: '持久化测试消息' }).catch(() => {});
-    await eventually(async () => view?.messages.some(m => m.text.includes('【模拟回复】这是本地开发夹具')) === true);
-    chat.close(); client = undefined; await host.close(); host = undefined;
+    await eventually(async () => materializedMessages(reader!).some(m => m.text.includes('【模拟回复】这是本地开发夹具')));
+    chat.close(); client = undefined; await reader!.close(); reader = undefined; await host.close(); host = undefined;
     // Simulate an older workspace: add the missing avatar without losing interaction data.
     await rm(avatarPath);
     host = await startDevelopment(root, 0); chat = await connect();
     await checkAvatar(sampleAvatar);
-    assert.deepEqual(view!.messages.filter(m => m.ui !== undefined).map(m => validateA2UISurface(m.ui)), surfaces);
-    assert.ok(view!.messages.some(m => m.text === '持久化测试消息'));
-    assert.ok(view!.messages.some(m => m.text.includes('【模拟回复】这是本地开发夹具')));
-    chat.close(); client = undefined; await host.close(); host = undefined;
+    await eventually(async () => materializedMessages(reader!).some(m => m.text.includes('【模拟回复】这是本地开发夹具')));
+    assert.deepEqual(materializedMessages(reader!).filter(m => m.ui !== undefined).map(m => validateA2UISurface(m.ui)), surfaces);
+    assert.ok(materializedMessages(reader!).some(m => m.text === '持久化测试消息'));
+    chat.close(); client = undefined; await reader!.close(); reader = undefined; await host.close(); host = undefined;
     await resetDevelopment(root);
     host = await startDevelopment(root, 0); chat = await connect();
     await checkAvatar(sampleAvatar);
-    assert.deepEqual(view!.messages.filter(m => m.ui !== undefined).map(m => validateA2UISurface(m.ui)), surfaces);
-    assert.ok(view!.messages.some(m => m.text.includes('今天下班路上闻到咖啡香')));
-    assert.equal(view!.messages.some(m => m.text === '持久化测试消息'), false);
+    await eventually(async () => materializedMessages(reader!).length === 22);
+    assert.deepEqual(materializedMessages(reader!).filter(m => m.ui !== undefined).map(m => validateA2UISurface(m.ui)), surfaces);
+    assert.ok(materializedMessages(reader!).some(m => m.text.includes('今天下班路上闻到咖啡香')));
+    assert.equal(materializedMessages(reader!).some(m => m.text === '持久化测试消息'), false);
     assert.equal((await chat.reminders({ sessionId: view!.sessionId })).reminders.length, 4);
     assert.equal(await readFile(join(parent, 'real-data'), 'utf8'), 'untouched');
-    chat.close(); client = undefined; await host.close(); host = undefined;
+    chat.close(); client = undefined; await reader!.close(); reader = undefined; await host.close(); host = undefined;
     // A previously selected development avatar survives startup unchanged.
     const chosenAvatar = await readFile(new URL('./fixtures/frontend-development/coffee.jpg', import.meta.url));
     await writeFile(avatarPath, chosenAvatar);
@@ -128,24 +144,26 @@ test('synthetic host persists real HTTP and WebSocket interactions and resets on
     await rm(join(root, 'data', 'workspace', 'unsafe-link'));
     await symlink(parent, join(parent, 'link'));
     await assert.rejects(resetDevelopment(join(parent, 'link')));
-  } finally { client?.close(); await host?.close(); await rm(parent, { recursive: true, force: true }); }
+  } finally { client?.close(); await reader?.close(); await host?.close(); await rm(parent, { recursive: true, force: true }); }
 });
 
 test('a stopped fixture can append example UI without replacing chat or background', { timeout: 30000 }, async () => {
   const parent = await mkdtemp(join(tmpdir(), 'cfl-ui-import-')), root = join(parent, 'dev');
   let host: Awaited<ReturnType<typeof startDevelopment>> | undefined;
   let chat: Awaited<ReturnType<typeof openChat>> | undefined;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   let view: ChatView | undefined;
   try {
     host = await startDevelopment(root, 0);
+    reader = await nativeSyncReader(host.partner);
     chat = await openChat(new WebSocket(host.origin.replace('http', 'ws') + '/api/chat/socket'), v => { view = v; }, () => {});
     await chat.submit({ operationId: crypto.randomUUID(), text: '保留这条消息' }).catch(() => {});
-    await eventually(async () => view?.messages.some(m => m.text.includes('【模拟回复】这是本地开发夹具')) === true);
+    await eventually(async () => materializedMessages(reader!).some(m => m.text.includes('【模拟回复】这是本地开发夹具')));
     const source = await readFile(new URL('./fixtures/frontend-development/coffee.jpg', import.meta.url));
     const upload = await fetch(host.origin + '/api/background-settings/landscape', { method: 'POST', headers: { origin: host.origin, 'content-type': 'image/jpeg' }, body: new Uint8Array(source) });
     assert.equal(upload.status, 200);
     const background = Buffer.from(await (await fetch(host.origin + '/api/backgrounds/landscape')).arrayBuffer());
-    chat.close(); chat = undefined; await host.close(); host = undefined;
+    chat.close(); chat = undefined; await reader.close(); reader = undefined; await host.close(); host = undefined;
     const path = join(root, 'data', 'fake-state.json');
     const state = JSON.parse(await readFile(path, 'utf8')) as { turns: Array<{ id: string; items: Array<{ id: string }> }> };
     // Simulate a fixture seeded before these examples, then append a new native turn.
@@ -155,13 +173,15 @@ test('a stopped fixture can append example UI without replacing chat or backgrou
     assert.equal(state.turns.some(turn => turn.id === demo.id), false);
     state.turns.push(demo); await writeFile(path + '.new', JSON.stringify(state)); await rename(path + '.new', path);
     host = await startDevelopment(root, 0);
+    reader = await nativeSyncReader(host.partner);
     chat = await openChat(new WebSocket(host.origin.replace('http', 'ws') + '/api/chat/socket'), v => { view = v; }, () => {});
-    assert.ok(view!.messages.some(m => m.text === '保留这条消息'));
-    assert.deepEqual(view!.messages.filter(m => m.ui !== undefined).map(m => validateA2UISurface(m.ui).createSurface.surfaceId), ['dev-seaside', 'dev-small-moments']);
+    await eventually(async () => materializedMessages(reader!).some(m => m.text === '保留这条消息')
+      && materializedMessages(reader!).filter(m => m.ui !== undefined).length === 2);
+    assert.deepEqual(materializedMessages(reader).filter(m => m.ui !== undefined).map(m => validateA2UISurface(m.ui).createSurface.surfaceId), ['dev-seaside', 'dev-small-moments']);
     assert.deepEqual(Buffer.from(await (await fetch(host.origin + '/api/backgrounds/landscape')).arrayBuffer()), background);
     const after = JSON.parse(await readFile(path, 'utf8')) as { turns: unknown[] };
     assert.deepEqual(after.turns.slice(0, previous.length), previous);
-  } finally { chat?.close(); await host?.close(); await rm(parent, { recursive: true, force: true }); }
+  } finally { chat?.close(); await reader?.close(); await host?.close(); await rm(parent, { recursive: true, force: true }); }
 });
 
 test('failed reset blocks start until an explicit reset succeeds', { timeout: 30000 }, async () => {

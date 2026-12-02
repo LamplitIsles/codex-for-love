@@ -1,10 +1,79 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { CodexAppServerClient } from '@jaminzhou/codex-app-server-client';
 import sharp from 'sharp';
 import { fixture, eventually } from './fixture.ts';
 import { StickerCatalog, packStickerId } from '../runtime/sticker-catalog.ts';
 import { createCodexChatBackend } from '../runtime/chat.ts';
+import { partnerPaths } from '../runtime/storage-paths.ts';
+import { readThumbnailSource, thumbnailIdentity } from '../runtime/image-thumbnails.ts';
+import { Store } from '../runtime/store.ts';
+import { createWebServer } from './web-server.ts';
+import { conversationImageId } from '../runtime/conversation-images.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
+import type { ImageRef } from '@lamplit/contracts';
+
+for (const missingIdentity of [false, true]) test(`a previously projected sticker image remains readable without ${missingIdentity ? 'native and catalogue identity' : 'its catalog identity'}`, async () => {
+  const f = await fixture();
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } }).png().toBuffer();
+  const turnId = 'saved-sticker-turn', itemId = 'saved-sticker-item', sourceId = 'saved-sticker-source';
+  const stickerId = 'uninstalled-sticker', version = 'a'.repeat(64);
+  const imageId = createHash('sha256').update(JSON.stringify([`turn:${turnId}`, itemId, stickerId, version])).digest('hex');
+  const catalogueId = conversationImageId('agent', `turn:${turnId}:${imageId}`);
+  const path = join(f.workspace, '.lamplit', 'generated', 'original.png');
+  await mkdir(join(f.workspace, '.lamplit', 'generated'), { recursive: true }); await writeFile(path, png);
+  const store = new Store(partnerPaths(f.workspace).database);
+  try {
+    await store.ensureMessage(sourceId, 123, 'synthetic');
+    await store.saveGeneratedImage({ id: imageId, operation_id: `turn:${turnId}`, name: 'saved.png', media_type: 'image/png', path }, itemId);
+    // A prior published photo has no assumed session/turn ownership.
+    await store.writeMediaIndex('previous-photos', [{ kind: 'photo', id: catalogueId, createdAt: 123, filename: 'saved.png', path, mediaType: 'image/png', origin: 'agent' }],
+      { kind: 'photos', collectionId: 'previous-photos' });
+  } finally { await store.close(); }
+  const item = { type: 'mcpToolCall', id: itemId, server: 'companion', tool: 'send_sticker', arguments: {}, status: 'completed',
+    result: { content: [{ type: 'text', text: JSON.stringify({ kind: 'sticker', ...(missingIdentity ? {} : { id: stickerId, version }), name: 'saved.png', tags: [], mediaType: 'image/png' }) }] } };
+  await writeFile(f.appServer.env.FAKE_SERVER_STATE!, JSON.stringify({ threadId: 'thread-fake', next: 5, turns: [{ id: turnId, status: 'completed', startedAt: 1700000000, items: [
+    { type: 'userMessage', id: 'saved-user', clientId: sourceId, content: [{ type: 'text', text: 'synthetic' }] }, item,
+  ] }] }));
+  let partner: Awaited<ReturnType<typeof f.createPartner>> | undefined;
+  let app: ReturnType<typeof createWebServer> | undefined;
+  try {
+    partner = await f.createPartner();
+    const image = await partner.sharedImageRef(imageId);
+    assert.equal(image?.availability, 'available');
+    if (image?.sticker) assert.deepEqual(image.sticker, { id: stickerId, version });
+    if (!missingIdentity) {
+      const reader = await nativeSyncReader(partner);
+      try { await eventually(async () => reader.rows().some(row => JSON.parse(row.renderJson).images?.some((value: { attachmentId: string }) => value.attachmentId === imageId))); }
+      finally { await reader.close(); }
+    }
+    const album = await partner.conversationImages();
+    assert.ok(album.images.some(value => value.filename === 'saved.png'));
+    app = createWebServer(partner, join(f.directory, 'assets'), { authorize: async req => req.headers.authorization === 'fixture-owner' });
+    app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
+    const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`, headers = { authorization: 'fixture-owner' };
+    const original = await fetch(`${origin}/api/chat/media/${imageId}/original`, { headers });
+    assert.equal(original.status, 200); assert.deepEqual(Buffer.from(await original.arrayBuffer()), png);
+    const thumb = await fetch(`${origin}/api/image-thumbnails/chat/${imageId}`, { headers });
+    assert.equal(thumb.status, 200); assert.equal(thumb.headers.get('content-type'), 'image/webp');
+    assert.equal((await fetch(`${origin}/api/chat/media/${imageId}/original`)).status, 401);
+    const favorite = await fetch(`${origin}/api/stickers/favorites/image`, { method: 'POST', headers: { ...headers, origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: partner.historySession(), imageId, name: 'synthetic', tags: [] }) });
+    assert.equal(favorite.status, 200);
+    const saved = await favorite.json() as { sticker: { id: string; version: string }; favorite: boolean };
+    assert.equal(saved.favorite, true); assert.equal(saved.sticker.id, `chat_${catalogueId}`);
+    assert.equal(saved.sticker.version, createHash('sha256').update(png).digest('hex'));
+    assert.notEqual(saved.sticker.id, stickerId, 'a shared path does not establish a prior catalogue identity');
+    const denied = await fetch(`${origin}/api/stickers/favorites/image`, { method: 'POST', headers: { ...headers, origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: partner.historySession(), imageId: 'b'.repeat(64), name: 'synthetic', tags: [] }) });
+    assert.ok(denied.status >= 400, 'unpublished images cannot be added to favorites');
+  } finally { await app?.close(); await partner?.close(); await f.close(); }
+});
 
 test('a completed mixed file operation keeps its preserved sticker and long-lived bytes', async () => {
   const f = await fixture(); const realNow = Date.now;
@@ -45,11 +114,17 @@ test('completed Companion sticker call projects one GIF image and retains it aft
   f.appServer.env.FAKE_STICKER_RESULT = JSON.stringify({ kind: 'sticker', id: old.id, version: old.version, name: old.name, tags: old.tags, mediaType: old.mediaType });
   f.appServer.env.FAKE_STICKER_IMAGE = (await catalog.asset(old.id, old.version)).model.toString('base64');
   let partner = await f.createPartner();
+  const imageFromSync = async () => {
+    const reader = await nativeSyncReader(partner);
+    try {
+      await eventually(async () => reader.rows().some(row => JSON.parse(row.renderJson).images?.length));
+      const row = reader.rows().find(value => JSON.parse(value.renderJson).images?.length)!;
+      return (JSON.parse(row.renderJson) as { images: ImageRef[] }).images[0]!;
+    } finally { await reader.close(); }
+  };
   try {
     await partner.submit(crypto.randomUUID(), 'send sticker');
-    await eventually(async () => (await createCodexChatBackend(partner).read()).messages.some(message => message.role === 'agent' && message.images?.length === 1));
-    let view = await createCodexChatBackend(partner).read();
-    const image = view.messages.find(message => message.role === 'agent' && message.images?.length)?.images?.[0]!;
+    const image = await imageFromSync();
     assert.deepEqual(image.sticker, { id: old.id, version: old.version });
     assert.equal(image.mediaType, 'image/gif');
     assert.equal('animated' in image, false);
@@ -58,12 +133,111 @@ test('completed Companion sticker call projects one GIF image and retains it aft
     const next = { ...manifest, stickers: [{ ...manifest.stickers[0]!, file: 'one.png' }] };
     await catalog.importPack(next, new Map([['one.png', { bytes: changed, mediaType: 'image/png' }]]));
     await partner.close(); partner = await f.createPartner();
-    view = await createCodexChatBackend(partner).read();
-    const restored = view.messages.find(message => message.role === 'agent' && message.images?.length)?.images?.[0]!;
+    const restored = await imageFromSync();
     assert.deepEqual(restored.sticker, image.sticker);
     assert.equal('animated' in restored, false);
     assert.deepEqual((await partner.sharedMedia(restored.attachmentId, 'original'))?.bytes, gif);
   } finally { catalog.close(); await f.close(); }
+});
+
+test('two stickers sharing an asset retain distinct identities without inferring old links from a path', async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } }).png().toBuffer();
+  const catalog = await StickerCatalog.open(f.workspace);
+  for (const id of ['first', 'second']) await catalog.importPack({ id, name: id, description: '', stickers: [{ id: 'one', file: 'one.png', name: 'synthetic', tags: [] }] }, new Map([['one.png', { bytes: png, mediaType: 'image/png' }]]));
+  const stickers = await Promise.all(['first', 'second'].map(id => catalog.get(packStickerId(id, 'one'))));
+  assert.ok(stickers[0] && stickers[1]);
+  const assets = await Promise.all(stickers.map(sticker => catalog.historicalAsset(sticker!.id, sticker!.version)));
+  assert.equal(assets[0]!.path, assets[1]!.path); assert.equal(stickers[0]!.version, stickers[1]!.version); assert.notEqual(stickers[0]!.id, stickers[1]!.id);
+  let partner = await f.createPartner();
+  try {
+    const session = partner.historySession();
+    await partner.submit(crypto.randomUUID(), 'synthetic'); await eventually(async () => !!(await f.nativeState()).streamingItem);
+    const turnId = (await f.nativeState()).active as string;
+    const items = stickers.map((sticker, i) => ({ type: 'mcpToolCall', id: `shared-sticker-${i}`, server: 'companion', tool: 'send_sticker', arguments: {}, status: 'completed',
+      result: { content: [{ type: 'text', text: JSON.stringify({ kind: 'sticker', id: sticker!.id, version: sticker!.version, name: sticker!.name, tags: sticker!.tags, mediaType: sticker!.mediaType }) }] } }));
+    const ids = items.map((item, i) => createHash('sha256').update(JSON.stringify([`turn:${turnId}`, item.id, stickers[i]!.id, stickers[i]!.version])).digest('hex'));
+    await f.streamCommand({ action: 'timeline', entries: items.map(item => ({ method: 'item/completed', item })) }); await partner.historyFence();
+    await eventually(async () => (await Promise.all(ids.map(id => partner.historyStore.scopedGeneratedImage(session, id)))).every(Boolean));
+    for (const [i, id] of ids.entries()) assert.deepEqual((await partner.historyStore.scopedGeneratedImage(session, id))?.sticker, { id: stickers[i]!.id, version: stickers[i]!.version });
+    const staleId = createHash('sha256').update(JSON.stringify([`turn:${turnId}`, items[0]!.id, stickers[1]!.id, stickers[1]!.version])).digest('hex');
+    const version = partner.historyEventVersion();
+    await f.streamCommand({ action: 'event', notification: { method: 'item/completed', params: { threadId: session, turnId, completedAtMs: Date.now(), item: { ...items[0], result: items[1]!.result } } } });
+    await eventually(async () => partner.historyEventVersion() > version); await partner.historyFence();
+    assert.equal(await partner.historyStore.scopedGeneratedImage(session, staleId), undefined);
+    await f.streamCommand({ action: 'complete', text: 'synthetic final' });
+    const generation = await partner.historyStore.chatSyncGeneration(session);
+    await eventually(async () => (await partner.historyStore.mediaScanState(session, generation)).latest?.turnId === turnId);
+    await partner.historyIdle(); await partner.close();
+    // An old row without an identity remains displayable; sharing its path is
+    // not evidence for either catalogue ID.
+    const database = new DatabaseSync(partnerPaths(f.workspace).database);
+    try { const remove = database.prepare('DELETE FROM generated_image_scopes WHERE session_id=? AND image_id=?'); for (const id of ids) remove.run(session, id); }
+    finally { database.close(); }
+    partner = await f.createPartner();
+    for (const [i, id] of ids.entries()) {
+      const ref = await partner.sharedImageRef(id);
+      if (ref?.sticker) assert.deepEqual(ref.sticker, { id: stickers[i]!.id, version: stickers[i]!.version });
+      assert.deepEqual((await partner.sharedMedia(id, 'original'))?.bytes, png);
+    }
+    const reader = await nativeSyncReader(partner);
+    try {
+      await eventually(async () => reader.rows().filter(row => JSON.parse(row.renderJson).images?.length).length === ids.length);
+      for (const [i, item] of items.entries()) assert.deepEqual((await partner.historyStore.scopedGeneratedImageForItem(session, `turn:${turnId}`, item.id))?.sticker,
+        { id: stickers[i]!.id, version: stickers[i]!.version });
+    } finally { await reader.close(); }
+  } finally { catalog.close(); await partner.close(); await f.close(); }
+});
+
+test('a scoped sticker remains verified without native history after the native item is corrected', async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } }).png().toBuffer();
+  const catalog = await StickerCatalog.open(f.workspace);
+  await catalog.importPack({ id: 'proof', name: 'proof', description: '', stickers: [{ id: 'one', file: 'one.png', name: 'synthetic', tags: [] }] }, new Map([['one.png', { bytes: png, mediaType: 'image/png' }]]));
+  const sticker = (await catalog.get(packStickerId('proof', 'one')))!;
+  const asset = await catalog.historicalAsset(sticker.id, sticker.version);
+  let partner = await f.createPartner(); const originalCall = CodexAppServerClient.prototype.call;
+  let calls = 0;
+  try {
+    await partner.submit(crypto.randomUUID(), 'synthetic'); await eventually(async () => !!(await f.nativeState()).streamingItem);
+    const sessionId = partner.historySession(), turnId = (await f.nativeState()).active as string;
+    const item = { type: 'mcpToolCall', id: 'corrected-sticker', server: 'companion', tool: 'send_sticker', arguments: {}, status: 'completed',
+      result: { content: [{ type: 'text', text: JSON.stringify({ kind: 'sticker', id: sticker.id, version: sticker.version, name: sticker.name, tags: sticker.tags, mediaType: sticker.mediaType }) }] } };
+    const imageId = createHash('sha256').update(JSON.stringify([`turn:${turnId}`, item.id, sticker.id, sticker.version])).digest('hex');
+    await f.streamCommand({ action: 'timeline', entries: [{ method: 'item/completed', item }] }); await partner.historyFence();
+    await eventually(async () => !!await partner.historyStore.scopedGeneratedImage(sessionId, imageId));
+    assert.deepEqual((await partner.historyStore.scopedGeneratedImage(sessionId, imageId))?.sticker, { id: sticker.id, version: sticker.version });
+    await f.streamCommand({ action: 'correct', turnId, item: { ...item, status: 'failed', result: null } }); await partner.historyFence(); await partner.historyIdle();
+    const call = originalCall as unknown as (this: CodexAppServerClient, method: string, ...args: unknown[]) => Promise<unknown>;
+    const unavailable = function (this: CodexAppServerClient, method: string, ...args: unknown[]) {
+      if (['thread/items/read', 'thread/items/list', 'thread/turns/list'].includes(method)) { calls++; return Promise.reject(new Error('fixture native history unavailable')); }
+      return call.call(this, method, ...args);
+    } as typeof originalCall;
+    CodexAppServerClient.prototype.call = unavailable;
+    await assert.rejects(partner.historyItems(turnId, [item.id]), /fixture native history unavailable/); calls = 0;
+    const ref = await partner.sharedImageRef(imageId);
+    assert.deepEqual(ref?.sticker, { id: sticker.id, version: sticker.version }); assert.equal(ref?.availability, 'available');
+    assert.deepEqual((await partner.sharedMedia(imageId, 'original'))?.bytes, png);
+    const source = await partner.thumbnailSource('chat', imageId); assert.ok(source);
+    const identity = await thumbnailIdentity(source); assert.ok(identity);
+    assert.deepEqual(await readThumbnailSource(source, identity), png); assert.equal(calls, 0);
+    CodexAppServerClient.prototype.call = originalCall; await partner.close();
+    f.appServer.env.FAKE_RESUME_ACTIVE = 'true'; partner = await f.createPartner(); await partner.historyIdle();
+    assert.deepEqual((await partner.historyStore.scopedGeneratedImage(sessionId, imageId))?.sticker, { id: sticker.id, version: sticker.version });
+    CodexAppServerClient.prototype.call = unavailable; calls = 0;
+    assert.deepEqual((await partner.sharedImageRef(imageId))?.sticker, { id: sticker.id, version: sticker.version });
+    assert.deepEqual((await partner.sharedMedia(imageId, 'original'))?.bytes, png);
+    const restarted = await partner.thumbnailSource('chat', imageId); assert.ok(restarted);
+    const restartedIdentity = await thumbnailIdentity(restarted); assert.ok(restartedIdentity);
+    assert.deepEqual(await readThumbnailSource(restarted, restartedIdentity), png); assert.equal(calls, 0);
+    const changedPng = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'red' } }).png().toBuffer();
+    await writeFile(asset.path, changedPng);
+    assert.equal((await partner.sharedImageRef(imageId))?.availability, 'available');
+    assert.deepEqual((await partner.sharedMedia(imageId, 'original'))?.bytes, changedPng);
+    const changed = await partner.thumbnailSource('chat', imageId); assert.ok(changed);
+    const changedIdentity = await thumbnailIdentity(changed); assert.ok(changedIdentity);
+    assert.deepEqual(await readThumbnailSource(changed, changedIdentity), changedPng); assert.equal(calls, 0);
+  } finally { CodexAppServerClient.prototype.call = originalCall; catalog.close(); await partner.close(); await f.close(); }
 });
 
 test('authenticated Human ID staging submits a static native model frame and restores the animated original', async () => {
@@ -190,7 +364,7 @@ test('a corrupted staged representative frame fails before native admission', as
   } finally { catalog.close(); await f.close(); }
 });
 
-test('corrupted historical sticker original is reported missing instead of serving changed bytes', async () => {
+test('chat reads its retained image while catalogue attachment verification remains strict', async () => {
   const { writeFile } = await import('node:fs/promises');
   const { imagePath } = await import('../runtime/images.ts');
   const f = await fixture(); await f.holdProvider(true);
@@ -203,9 +377,14 @@ test('corrupted historical sticker original is reported missing instead of servi
     const staged = await partner.stickerBackend(async () => true, () => true).stage({ sessionId, operationId, sticker: { id: sticker.id, version: sticker.version } }, async () => true);
     await partner.submitNativeDelivery({ operationId, text: '', images: [staged.image] }); await eventually(async () => await f.consumed(operationId));
     await eventually(async () => (await partner.conversationImages()).images.some(image => image.attachmentId === staged.image.attachmentId));
-    await writeFile(imagePath(f.workspace, { id: staged.image.attachmentId, media_type: 'image/png' }), Buffer.concat([png, Buffer.from('changed')]));
+    const changed = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } }).png().toBuffer();
+    await writeFile(imagePath(f.workspace, { id: staged.image.attachmentId, media_type: 'image/png' }), changed);
     assert.equal((await partner.conversationImages()).images.find(image => image.filename === staged.image.name)?.attachmentId, undefined);
-    assert.equal((await partner.sharedImageRef(staged.image.attachmentId))?.availability, 'missing');
-    assert.equal(await partner.sharedMedia(staged.image.attachmentId, 'original'), null);
+    assert.equal((await partner.sharedImageRef(staged.image.attachmentId))?.availability, 'available');
+    assert.deepEqual((await partner.sharedMedia(staged.image.attachmentId, 'original'))?.bytes, changed);
+    const source = await partner.thumbnailSource('chat', staged.image.attachmentId); assert.ok(source);
+    const identity = await thumbnailIdentity(source); assert.ok(identity);
+    assert.deepEqual(await readThumbnailSource(source, identity), changed);
+    assert.deepEqual((await catalog.asset(sticker.id, sticker.version)).original, png);
   } finally { catalog.close(); await f.close(); }
 });

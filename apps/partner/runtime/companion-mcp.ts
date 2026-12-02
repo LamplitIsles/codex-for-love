@@ -11,8 +11,8 @@ import { readRelationshipJournal, updateRelationshipJournal } from './relationsh
 import { partnerPaths } from './storage-paths.ts';
 import { synthesizeSpeech } from './speech.ts';
 import { elevenLabsSpeech } from './elevenlabs-voice.ts';
-import { pageConversationImages, readConversationImages, withAvailability } from './conversation-images.ts';
-import { readMediaPage } from './conversation-media.ts';
+import { readPhoto, readPhotoPage } from './photo-index.ts';
+import { readIndexedMediaPage } from './indexed-conversation-media.ts';
 import { join } from 'node:path';
 import { StickerCatalog, stickerMetadataSchema } from './sticker-catalog.ts';
 import { inspectStickerImage } from './sticker-image.ts';
@@ -28,7 +28,7 @@ const workspace = process.argv[2];
 if (!workspace) throw new Error('Companion MCP requires a workspace path');
 const configPath = process.argv[3];
 const journal = partnerPaths(workspace).relationshipJournal;
-const conversationImages = partnerPaths(workspace).conversationImages;
+const conversationDatabase = partnerPaths(workspace).database;
 const alarms = partnerPaths(workspace).alarms;
 const conversationSearch = createConversationSearch({ workspace });
 const cursors = panelCursors();
@@ -56,13 +56,13 @@ server.registerTool('read_diary', { description: 'Read one dated memory diary en
   return { content: [{ type: 'text', text: JSON.stringify(entry) }] };
 });
 server.registerTool('list_photos', { description: 'List our shared photo library: human-sent, Agent-generated, and restored historical conversation images, newest first in bounded pages. Returned local paths may be inspected deliberately with native tools.', inputSchema: { limit: z.number().int().min(1).max(50).optional(), cursor: z.string().regex(/^[A-Za-z0-9_-]{54}$/u).optional() } }, async ({ limit, cursor }) => {
-  const page = pageConversationImages(await withAvailability(await readConversationImages(conversationImages)), limit ?? 5, cursor);
+  const page = await readPhotoPage(conversationDatabase, limit ?? 5, cursor);
   return { content: [{ type: 'text', text: JSON.stringify({ images: page.images.map(({ id, filename, path, created, origin, available }) => ({ id, filename, path, directory: dirname(path), created, origin, available })), ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) }) }] };
 });
 server.registerTool('list_conversation_media', { description: 'List visible standalone voice messages or shared chat files in this conversation, newest first, 30 per page.', inputSchema: { kind: z.enum(['voice', 'file']), cursor: z.string().min(1).max(4096).optional() } }, async ({ kind, cursor }) => {
   try {
     const paths = partnerPaths(workspace);
-    const page = await readMediaPage(paths.conversationMedia, join(paths.managedRoot, 'thread.json'), undefined, kind, cursor);
+    const page = await readIndexedMediaPage(paths.database, join(paths.managedRoot, 'thread.json'), undefined, kind, cursor);
     return { content: [{ type: 'text' as const, text: JSON.stringify(page) }] };
   } catch { return { content: [{ type: 'text' as const, text: 'Conversation media is unavailable or the cursor is invalid' }], isError: true }; }
 });
@@ -138,8 +138,7 @@ server.registerTool('favorite_sticker', { description: stickerToolDescriptions.f
     const sticker = await stickers.favoriteImage('agent', { kind: 'upload' }, { name: input.name, tags: input.tags, bytes, mediaType: input.mediaType });
     return { content: [{ type: 'text' as const, text: JSON.stringify({ sticker, favorite: true }) }] };
   }
-  const images = await withAvailability(await readConversationImages(conversationImages));
-  const image = images.find(entry => entry.id === input.conversationImageId);
+  const image = await readPhoto(conversationDatabase, input.conversationImageId!);
   if (!image?.available) throw new Error('Conversation image unavailable');
   const file = await open(image.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   let bytes: Buffer;

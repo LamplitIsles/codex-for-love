@@ -1,4 +1,3 @@
-import { startMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdir, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
@@ -15,6 +14,7 @@ import { completeAlarmOccurrence, createAlarm, editAlarm, deleteAlarm, listAlarm
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { fixture, eventually } from './fixture.ts';
 import { fixtureImage, seedNow, seedPanels } from './panels-seed.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 test('public panels read native journal, diary, catalogue and SQLite; MCP writes, scope, schema, errors and auth', async () => {
   const f = await fixture(); const data = await seedPanels(f.workspace, f.appServer.env.FAKE_SERVER_STATE!);
@@ -114,6 +114,7 @@ for (const kind of ['once', 'interval'] as const) for (const lateness of [60000,
     clock = alarm.nextAt + lateness;
     await f.holdProvider(true);
     let partner = await f.createPartner({ now: () => clock });
+    let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
     try {
       await partner.checkAlarms();
       const starts = (await f.requests()).filter(r => r.method === 'turn/start');
@@ -129,22 +130,23 @@ for (const kind of ['once', 'interval'] as const) for (const lateness of [60000,
         const message = (await backend.read()).messages.find(m => m.id === id)!;
         assert.equal(message.text, 'immutable reminder');
         assert.deepEqual(message.source, { kind: 'reminder', reminderId: alarm.id, occurrenceId: id });
-        assert.equal((await startMessages(backend)).messages.some(m => m.id === id), false);
+        reader = await nativeSyncReader(partner);
         await partner.checkAlarms(); assert.equal((await f.requests()).filter(r => r.method === 'turn/start').length, 1);
         await f.holdProvider(false); await eventually(async () => (await partner.snapshot()).results.some(r => r.chatStatus === 'completed'));
-        await eventually(async () => (await startMessages(backend)).messages.some(m => m.id === id && m.source?.kind === 'reminder'));
+        await eventually(async () => reader!.rows().some(row => row.messageId === id && JSON.parse(row.renderJson).source?.kind === 'reminder'));
         // A reminder occurrence is not a Human submission and carries no delivery
         // receipt. Observable here: the fake engine recorded a native user item
         // for this occurrence, and its source stays stable through the shared read.
         assert.equal(await f.consumed(id), true);
-        const accepted = (await backend.read()).messages.find(m => m.id === id)!;
-        assert.equal(typeof accepted.turnId, 'string');
-        assert.notEqual(accepted.turnId, '');
-        assert.deepEqual(accepted.source, message.source);
-        await partner.close(); partner = await f.createPartner({ now: () => clock });
-        assert.deepEqual((await createCodexChatBackend(partner).read()).messages.find(m => m.id === id)?.source, message.source);
+        const accepted = reader.rows().find(row => row.messageId === id)!;
+        assert.equal(typeof accepted.turnId, 'string'); assert.notEqual(accepted.turnId, '');
+        assert.deepEqual(JSON.parse(accepted.renderJson).source, message.source);
+        await reader.close(); reader = undefined; await partner.close(); partner = await f.createPartner({ now: () => clock });
+        reader = await nativeSyncReader(partner);
+        await eventually(async () => reader!.rows().some(row => row.messageId === id));
+        assert.deepEqual(JSON.parse(reader.rows().find(row => row.messageId === id)!.renderJson).source, message.source);
         assert.equal((await f.requests()).filter(r => r.method === 'turn/start').length, 1);
       }
-    } finally { await f.close(); }
+    } finally { await reader?.close(); await f.close(); }
   });
 }

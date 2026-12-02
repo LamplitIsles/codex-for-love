@@ -53,7 +53,7 @@ async function initializePostAcceptanceHost(assets: string, evidence: string | u
     f.config.post = { endpoint: post.endpoint, agent_id: 'cfl' };
     f.credentials.post = post.token; f.credentials.post_receiver = post.receiver;
     await writeControl(); partner = await f.createPartner({ now: () => clock });
-    off = partner.subscribe(() => { for (const listener of listeners) listener(); });
+    off = partner.subscribeChat(() => { for (const listener of listeners) listener(); });
     for (const listener of listeners) listener();
   }
   await start();
@@ -121,7 +121,11 @@ async function initializePostAcceptanceHost(assets: string, evidence: string | u
       'content-type': 'application/json', cookie: 'post-test-owner=1', authorization: `Bearer ${post.receiver}` }, body: JSON.stringify(e) });
     if (response.status !== 202) throw new Error(`Native ingress ${response.status}`);
     const id = postInputId(post.endpoint, e);
-    await eventually(async () => (await partner.snapshot()).results.some(r => r.sourceIds.includes(id) && r.status === 'completed') && !(await partner.snapshot()).typing);
+    await eventually(async () => {
+      const segment = await partner.historyStore.inputSegment(id);
+      const state = await f.nativeState() as { turns: Array<{ id: string; status: string }> };
+      return !!segment && state.turns.some(turn => turn.id === segment.turn_id && turn.status === 'completed') && !(await partner.snapshot()).typing;
+    });
     control.hold = true; await writeControl();
   }
   async function reset() {
@@ -158,7 +162,11 @@ async function initializePostAcceptanceHost(assets: string, evidence: string | u
     } else if (input.action === 'reminder') {
       const alarm = createAlarm(partnerPaths(f.workspace).alarms, '测试提醒', { kind: 'once', at: new Date(clock + 1000).toISOString() }, clock);
       clock += 2000; control.completedText = 'fixture reminder reply'; control.hold = false; await writeControl(); await partner.checkAlarms();
-      await eventually(async () => (await partner.snapshot()).results.some(r => r.sourceIds.includes(`alarm:${alarm.id}:${alarm.nextAt}`) && r.status === 'completed') && !(await partner.snapshot()).typing); control.hold = true; await writeControl();
+      await eventually(async () => {
+        const segment = await partner.historyStore.inputSegment(`alarm:${alarm.id}:${alarm.nextAt}`);
+        const state = await f.nativeState() as { turns: Array<{ id: string; status: string }> };
+        return !!segment && state.turns.some(turn => turn.id === segment.turn_id && turn.status === 'completed') && !(await partner.snapshot()).typing;
+      }); control.hold = true; await writeControl();
     } else if (input.action !== 'state') throw new Error('Unknown action');
     await settled();
     if (evidence) {
@@ -181,6 +189,7 @@ async function initializePostAcceptanceHost(assets: string, evidence: string | u
   cleanup.push(async () => { controls.closeAllConnections(); if (controls.listening) await new Promise<void>(done => controls.close(() => done())); });
   controls.listen(0, '127.0.0.1'); await once(controls, 'listening');
   return { origin, controlUrl: `http://127.0.0.1:${(controls.address() as { port: number }).port}/__test/post-source-ui`, action,
+    currentPartner() { return partner; },
     async close() { observer?.close(); off(); await app.close(); await f.close(); await post.close(); controls.closeAllConnections(); await new Promise<void>(done => controls.close(() => done())); } };
 }
 if (process.argv[1] === import.meta.filename) {

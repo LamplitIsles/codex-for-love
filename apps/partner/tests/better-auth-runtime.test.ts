@@ -306,7 +306,7 @@ test('sign-out revokes native grants issued to the browser session', async () =>
     assert.match(signOut.headers.get('set-cookie') ?? '', /better-auth\.session_token=;/);
     await socketClosed;
     assert.equal((await request('/api/auth/status', { token: tokens.access_token }).then(r => r.json()) as { state: string }).state, 'signed_out');
-    assert.equal((await request('/api/session', { token: tokens.access_token })).status, 401);
+    assert.equal((await request('/api/chat/workspace-image?path=x', { token: tokens.access_token })).status, 401);
     assert.equal((await request('/api/cancel', { method: 'POST', data: { id: 'test' }, token: tokens.access_token })).status, 401);
     assert.equal(cancellations, 1);
     assert.equal(await rejected(origin), 403);

@@ -1,8 +1,9 @@
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import sharp from 'sharp';
@@ -11,6 +12,7 @@ import { classifyKeetTrigger, keetEvent } from '../runtime/keet.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { Store } from '../runtime/store.ts';
 import { fixture, eventually } from './fixture.ts';
+import { createCodexChatBackend } from '../runtime/chat.ts';
 
 function message(sequence: number, text: string, kind: 'group' | 'dm' | 'broadcast' = 'group', mentionsIdentity = false) {
   return { type: 'message', eventId: randomUUID(), sequence, messageId: { deviceId: 'peer', seq: sequence }, timestamp: sequence,
@@ -25,6 +27,162 @@ async function host(partner: Awaited<ReturnType<Awaited<ReturnType<typeof fixtur
 }
 
 const starts = async (f: Awaited<ReturnType<typeof fixture>>) => (await f.requests()).filter(request => request.method === 'turn/start');
+
+for (const pureImage of [false, true]) test(`a queued ${pureImage ? 'pure-image' : 'text'} Keet DM starts once after the blocking active turn survives restart`, async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true'; f.appServer.env.FAKE_RESUME_ACTIVE = 'true';
+  const image = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#aa8855' } }).png().toBuffer();
+  const kfa = createServer((_request, response) => response.writeHead(200, { 'content-type': 'image/png' }).end(image));
+  kfa.listen(0, '127.0.0.1'); await once(kfa, 'listening');
+  f.config.keet = { endpoint: `http://127.0.0.1:${(kfa.address() as { port: number }).port}` }; f.credentials.keet = 'test-only';
+  const event = pureImage ? { ...message(1, '', 'dm'), images: [{ status: 'available', mediaType: 'image/png', ref: `${randomUUID()}.png` }] } : message(1, 'synthetic', 'dm');
+  const id = `keet:webhook:${event.eventId}`;
+  let app: Awaited<ReturnType<typeof host>> | undefined;
+  try {
+    let partner = await f.createPartner(); app = await host(partner, f.directory);
+    await partner.submitNativeDelivery({ operationId: randomUUID(), text: 'synthetic active' });
+    await eventually(async () => !!(await f.nativeState()).streamingItem);
+    assert.equal((await app.post(event)).status, 202);
+    assert.ok((await partner.historyStore.pendingMessages()).some(row => row.id === id));
+    assert.equal((await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length, 0);
+    await app.app.close(); app = undefined;
+    const store = new Store(partnerPaths(f.workspace).database);
+    try {
+      assert.ok((await store.pendingMessages()).some(row => row.id === id));
+      assert.equal(await store.inputSegment(id), undefined);
+      assert.equal(await store.deliveryAttempt(id, 'thread-fake'), undefined);
+      assert.ok(await store.keetContext(id));
+      assert.deepEqual({ ...await store.keetDispatch(id) }, { state: 'queued', sessionId: null });
+    } finally { await store.close(); }
+    partner = await f.createPartner(); app = await host(partner, f.directory);
+    await f.streamCommand({ action: 'complete', text: 'synthetic active answer' });
+    await eventually(async () => (await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length === 1, 2_000);
+    assert.equal((await app.post(event)).status, 202);
+    assert.equal((await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length, 1);
+  } finally { await app?.app.close(); kfa.closeAllConnections(); await new Promise<void>(resolve => kfa.close(() => resolve())); await f.close(); }
+});
+
+for (const evidence of ['visible', 'hidden', 'tampered'] as const) test(`a Keet input accepted before a lost response handles ${evidence} native evidence without replay`, async () => {
+  const f = await fixture(); f.config.keet = { endpoint: 'http://127.0.0.1:8765' }; f.credentials.keet = 'test-only';
+  const event = message(1, 'synthetic', 'dm'), id = `keet:webhook:${event.eventId}`;
+  let app: Awaited<ReturnType<typeof host>> | undefined;
+  try {
+    let partner = await f.createPartner(); app = await host(partner, f.directory);
+    await writeFile(f.appServer.env.FAKE_SERVER_CONTROL!, JSON.stringify({ acceptKeetThenDisconnect: true }));
+    assert.equal((await app.post(event)).status, 202);
+    await eventually(async () => (await f.requests()).some(row => row.fixtureAcceptedKeetBeforeDisconnect === true));
+    try { await app.app.close(); }
+    catch (error) { assert.match(String(error), /exited abnormally/); }
+    app = undefined;
+    const store = new Store(partnerPaths(f.workspace).database);
+    try {
+      assert.ok((await store.pendingMessages()).some(row => row.id === id));
+      assert.equal(await store.inputSegment(id), undefined);
+      assert.equal(await store.deliveryAttempt(id, 'thread-fake'), undefined);
+      assert.ok(await store.keetContext(id));
+      assert.deepEqual({ ...await store.keetDispatch(id) }, { state: 'unknown', sessionId: 'thread-fake' });
+    } finally { await store.close(); }
+    const socket = join(f.workspace, '.lamplit', 'run', 'codex.sock');
+    const stale = await lstat(socket).catch(() => undefined);
+    if (stale) { assert.equal(stale.isSocket(), true); await unlink(socket); }
+    await writeFile(f.appServer.env.FAKE_SERVER_CONTROL!, JSON.stringify(evidence === 'hidden' ? { hiddenHistoryClientIds: [id] }
+      : evidence === 'tampered' ? { historyContentOverrides: { [id]: [{ type: 'text', text: 'synthetic changed' }] } } : {}));
+    partner = await f.createPartner(); app = await host(partner, f.directory);
+    await partner.historyIdle();
+    const pending = (await partner.historyStore.pendingMessages()).some(row => row.id === id);
+    assert.equal(pending, evidence !== 'visible');
+    assert.equal(Boolean(await partner.historyStore.inputSegment(id)), evidence === 'visible');
+    assert.equal((await app.post(event)).status, 202);
+    assert.equal((await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length, 1);
+    if (evidence === 'tampered') {
+      const ordinary = randomUUID();
+      await partner.submitNativeDelivery({ operationId: ordinary, text: 'synthetic ordinary input' });
+      await eventually(async () => (await starts(f)).some(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === ordinary));
+      assert.equal((await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length, 1);
+    }
+  } finally { await app?.app.close(); await f.close(); }
+});
+
+test('a definitive Keet start rejection stays queued without a same-process retry loop', async () => {
+  const f = await fixture(); f.config.keet = { endpoint: 'http://127.0.0.1:8765' }; f.credentials.keet = 'test-only';
+  f.appServer.env.FAKE_REJECT_START_INVALID = 'true';
+  const rejected = message(1, 'synthetic rejected', 'dm'), id = `keet:webhook:${rejected.eventId}`;
+  let app: Awaited<ReturnType<typeof host>> | undefined;
+  try {
+    let partner = await f.createPartner(); app = await host(partner, f.directory);
+    await writeFile(f.appServer.env.FAKE_SERVER_CONTROL!, JSON.stringify({ rejectStart: true }));
+    assert.equal((await app.post(rejected)).status, 202);
+    await eventually(async () => (await partner.historyStore.keetDispatch(id))?.state === 'queued'
+      && (await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length === 1);
+    assert.deepEqual({ ...await partner.historyStore.keetDispatch(id) }, { state: 'queued', sessionId: partner.historySession() });
+    await writeFile(f.appServer.env.FAKE_SERVER_CONTROL!, '{}');
+    assert.equal((await app.post(rejected)).status, 202);
+    const other = message(2, 'synthetic other', 'dm');
+    assert.equal((await app.post(other)).status, 202);
+    await eventually(async () => (await starts(f)).some(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === `keet:webhook:${other.eventId}`));
+    assert.equal((await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length, 1);
+    await app.app.close(); app = undefined;
+    partner = await f.createPartner(); app = await host(partner, f.directory);
+    await eventually(async () => (await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length === 2);
+    assert.equal((await app.post(rejected)).status, 202);
+    assert.equal((await starts(f)).filter(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === id).length, 2);
+  } finally { await app?.app.close(); await f.close(); }
+});
+
+for (const evidence of ['valid', 'text', 'image', 'bytes', 'order', 'foreign'] as const) test(`merged Keet native evidence verifies both source slots and ${evidence} content`, async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
+  const image = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#998877' } }).png().toBuffer();
+  const kfa = createServer((_request, response) => response.writeHead(200, { 'content-type': 'image/png' }).end(image));
+  kfa.listen(0, '127.0.0.1'); await once(kfa, 'listening');
+  f.config.keet = { endpoint: `http://127.0.0.1:${(kfa.address() as { port: number }).port}` }; f.credentials.keet = 'test-only';
+  const first = message(1, 'synthetic first', 'dm');
+  const second = { ...message(2, '', 'dm'), images: [{ status: 'available', mediaType: 'image/png', ref: `${randomUUID()}.png` }] };
+  const ids = [first, second].map(event => `keet:webhook:${event.eventId}`);
+  let app: Awaited<ReturnType<typeof host>> | undefined;
+  try {
+    let partner = await f.createPartner(); app = await host(partner, f.directory);
+    await partner.submitNativeDelivery({ operationId: randomUUID(), text: 'synthetic blocker' });
+    await eventually(async () => !!(await f.nativeState()).streamingItem);
+    assert.equal((await app.post(first)).status, 202);
+    assert.equal((await app.post(second)).status, 202);
+    await app.app.close(); app = undefined;
+    const store = new Store(partnerPaths(f.workspace).database);
+    let inputs: Array<NonNullable<Awaited<ReturnType<Store['inputPayload']>>>>;
+    try {
+      inputs = await Promise.all(ids.map(async id => { const value = await store.inputPayload(id); assert.ok(value); return value; }));
+      assert.equal(await store.beginKeetAdmission(ids[0]!, 'thread-fake'), true);
+      assert.equal(await store.beginKeetAdmission(ids[1]!, evidence === 'foreign' ? 'other-thread' : 'thread-fake'), true);
+    } finally { await store.close(); }
+    const state = await f.nativeState();
+    const blocking = state.turns.find((turn: { id: string }) => turn.id === state.active);
+    blocking.status = 'completed'; blocking.completedAt = 1700000002; state.active = null; state.streamingItem = null;
+    const text = inputs.map(input => input.input).join('\n');
+    const item = { type: 'userMessage', id: 'merged-keet-item', clientId: `merged:${(evidence === 'order' ? [...ids].reverse() : ids).join(',')}`,
+      content: [{ type: 'text', text: evidence === 'text' ? `${text} changed` : text },
+        { type: 'localImage', path: evidence === 'image' ? join(f.directory, 'wrong.png') : inputs[1]!.images[0]!.path }] };
+    state.turns.push({ id: 'merged-keet-turn', status: 'completed', startedAt: 1700000003, completedAt: 1700000004, items: [item] });
+    await writeFile(f.appServer.env.FAKE_SERVER_STATE!, JSON.stringify(state));
+    if (evidence === 'bytes') await writeFile(inputs[1]!.images[0]!.path, Buffer.from('synthetic changed bytes'));
+    partner = await f.createPartner(); app = await host(partner, f.directory);
+    await partner.historyIdle();
+    for (const [index, id] of ids.entries()) {
+      const segment = await partner.historyStore.inputSegment(id);
+      if (evidence === 'valid') {
+        assert.equal(segment?.turn_id, 'merged-keet-turn'); assert.equal(segment.item_id, 'merged-keet-item'); assert.equal(segment.segment_index, index);
+        assert.equal(await partner.historyStore.keetDispatch(id), undefined);
+      } else {
+        assert.equal(segment, undefined);
+        assert.equal((await partner.historyStore.keetDispatch(id))?.state, 'unknown');
+      }
+    }
+    assert.equal((await starts(f)).filter(row => ids.includes((row.params as { clientUserMessageId?: string }).clientUserMessageId ?? '')).length, 0);
+    if (evidence === 'foreign') {
+      const ordinary = randomUUID();
+      await partner.submitNativeDelivery({ operationId: ordinary, text: 'synthetic ordinary input' });
+      await eventually(async () => (await starts(f)).some(row => (row.params as { clientUserMessageId?: string }).clientUserMessageId === ordinary));
+      assert.equal((await starts(f)).filter(row => ids.includes((row.params as { clientUserMessageId?: string }).clientUserMessageId ?? '')).length, 0);
+    }
+  } finally { await app?.app.close(); kfa.closeAllConnections(); await new Promise<void>(resolve => kfa.close(() => resolve())); await f.close(); }
+});
 
 test('local webhook buffers Group, triggers Group and DM, ignores Broadcast, and deduplicates after restart', async () => {
   const f = await fixture(); f.config.keet = { endpoint: 'http://127.0.0.1:8765' }; f.credentials.keet = 'mcp-only-credential';
@@ -138,6 +296,8 @@ test('an older Companion page retains Keet source attribution after Partner rest
     const trigger = message(1, 'original Keet text', 'group', true);
     assert.equal((await app.post(trigger)).status, 202);
     await eventually(async () => (await starts(f)).length === 1);
+    await eventually(async () => (await f.nativeState()).turns.some((turn: { status: string }) => turn.status === 'completed'));
+    await partner.historyIdle();
     await app.app.close(); app = undefined;
     await partner.close();
     // Later test-owned records make the real Keet trigger fall off the newest page.
@@ -145,7 +305,7 @@ test('an older Companion page retains Keet source attribution after Partner rest
     // native item exists; Keet, Matrix, Post and reminder rows keep their own
     // retention rules. These later records are ordinary Human ones, so they need
     // both their durable metadata and their native user item.
-    const later = Array.from({ length: 51 }, () => randomUUID());
+    const later = Array.from({ length: 150 }, () => randomUUID());
     const store = new Store(partnerPaths(f.workspace).database);
     try { for (const id of later) await store.ensureMessage(id, Date.now()); }
     finally { await store.close(); }
@@ -156,15 +316,17 @@ test('an older Companion page retains Keet source attribution after Partner rest
     ] })));
     await writeFile(statePath, JSON.stringify(state));
     const resumed = await f.createPartner(); app = await host(resumed, f.directory);
-    const newest = await (await fetch(`${app.base}/api/session`)).json() as { hasMore: boolean; before: number; messages: Array<{ id: string }> };
-    assert.equal(newest.hasMore, true);
-    assert(!newest.messages.some(row => row.id === `keet:webhook:${trigger.eventId}`));
-    const older = await (await fetch(`${app.base}/api/session?before=${newest.before}`)).json() as { messages: Array<{ id: string; input: string; keet?: { text: string; kind: string; senderLabel: string; destination: string } }> };
-    const source = older.messages.find(row => row.id === `keet:webhook:${trigger.eventId}`);
-    assert(source);
-    assert.equal(source.input, trigger.text);
-    assert.deepEqual(source.keet && { text: source.keet.text, kind: source.keet.kind, senderLabel: source.keet.senderLabel, destination: source.keet.destination },
-      { text: 'original Keet text', kind: 'group', senderLabel: 'Alice', destination: 'Friends' });
+    const reader = await nativeSyncReader(resumed);
+    try {
+      const id = `keet:webhook:${trigger.eventId}`;
+      await eventually(async () => reader.rows().some(row => row.messageId === id), 20_000);
+      const rows = reader.rows();
+      const source = rows.find(row => row.messageId === id);
+      assert(source); assert.equal(source.text, trigger.text);
+      assert.deepEqual(JSON.parse(source.renderJson).source, { kind: 'keet', channel: 'group', senderLabel: 'Alice', destination: 'Friends' });
+      assert.ok(rows.findIndex(row => row.messageId === id) < rows.findIndex(row => row.messageId === later[0]));
+    } finally { await reader.close(); }
+
   } finally { await app?.app.close(); await f.close(); }
 });
 
@@ -252,10 +414,14 @@ test('trusted Groups are a standing conversation rule and aliases promote only a
     assert.equal(first.additionalContext['codex-for-love.keet-reactions'], undefined);
     assert.equal((await app.post(alias)).status, 202);
     // This restart checks completed-turn persistence, not resuming an active fake turn.
-    await eventually(async () => {
-      const snapshot = await partner.snapshot();
-      return !snapshot.typing && snapshot.results?.some(result => result.sourceIds.includes(`keet:webhook:${alias.eventId}`) && result.answers.length > 0) === true;
-    });
+    await eventually(async () => !(await partner.snapshot()).typing);
+    const initialReader = await nativeSyncReader(partner);
+    try {
+      await eventually(async () => {
+        const rows = initialReader.rows(), source = rows.find(row => row.messageId === `keet:webhook:${alias.eventId}`);
+        return !!source && rows.some(row => row.role === 'agent' && row.turnId === source.turnId && !!row.text);
+      });
+    } finally { await initialReader.close(); }
     await app.app.close(); app = undefined;
     const resumed = await f.createPartner(); app = await host(resumed, f.directory);
     assert.equal((await app.post(alias)).status, 202);
@@ -263,8 +429,10 @@ test('trusted Groups are a standing conversation rule and aliases promote only a
     assert.equal((await app.post(message(4, '汐 is here'))).status, 202);
     await eventually(async () => (await starts(f)).length === 2);
     assert.equal(((await starts(f))[1]!.params as { input: Array<{ text: string }> }).input[0]!.text, '汐 is here');
-    const snapshot = await resumed.snapshot();
-    assert.equal(snapshot.messages.filter(row => row.keet).length, 2);
+    const reader = await nativeSyncReader(resumed);
+    try { await eventually(async () => reader.rows().filter(row => JSON.parse(row.renderJson).source?.kind === 'keet').length === 2); }
+    finally { await reader.close(); }
+
   } finally { await app?.app.close(); await f.close(); }
 });
 

@@ -3,7 +3,7 @@ import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAlarm } from '../runtime/alarms.ts';
-import { conversationImageId, writeConversationImages, type ConversationImage } from '../runtime/conversation-images.ts';
+import { conversationImageId, type ConversationImage } from '../runtime/conversation-images.ts';
 import { replaceRelationshipJournal } from '../runtime/relationship-journal.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { Store } from '../runtime/store.ts';
@@ -61,7 +61,7 @@ export async function seedDevelopment(workspace: string, fakeStatePath: string) 
       ] });
     }
   } finally { await store.close(); }
-  await writeConversationImages(paths.conversationImages, images);
+  await writeFile(paths.conversationImages, JSON.stringify(images));
   await writeFile(join(paths.managedRoot, 'thread.json'), JSON.stringify({ threadId: 'thread-fake', model: 'gpt-5.6-luna' }));
   await writeFile(fakeStatePath, JSON.stringify({ threadId: 'thread-fake', next: 100, turns }));
   createAlarm(paths.alarms, '明天带上外套', { kind: 'once', at: '2026-10-03T01:00:00Z' }, developmentNow);

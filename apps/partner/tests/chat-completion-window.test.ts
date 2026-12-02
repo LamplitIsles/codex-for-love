@@ -5,7 +5,13 @@ import { createChatHost } from '@lamplit/contracts/server';
 import type { Partner } from '../runtime/partner.ts';
 
 function backendFor(partner: Partner) {
-  Object.assign(partner, { historySession: () => 'fixture-session', historyTurns: () => [], historyFence: async () => {}, subscribeHistory: () => () => {}, historyStore: { reconcileHistoryIndex: async () => ({ historyId: 'fixture', head: 0, prefixHash: '0'.repeat(64) }) } });
+  let active: string | null = null;
+  const snapshot = partner.snapshot.bind(partner);
+  Object.assign(partner, { historySession: () => 'fixture-session', historyTurns: () => [], historyFence: async () => {}, subscribeHistory: () => () => {},
+    historySignal: () => new AbortController().signal, historyUseContextReader: () => {},
+    historyActiveTurn: () => partner.streamingReply()?.turnId ?? active,
+    snapshot: async (...args: Parameters<Partner['snapshot']>) => { const value = await snapshot(...args); active = value.cancellable[0] ?? null; return value; },
+    historyStore: { reconcileHistoryIndex: async () => ({ historyId: 'fixture', head: 0, prefixHash: '0'.repeat(64) }) } });
   return createCodexChatBackend(partner);
 }
 
@@ -215,24 +221,6 @@ test('single-view host disconnects after an exhausted inconsistent invalidation'
     try { assert.deepEqual((await fresh.read()).messages.map(message => message.id), ['a']); }
     finally { recovered.close(); }
   } finally { host.close(); }
-});
-
-test('a history read cannot cross a Store replacement with the same session ID', async () => {
-  const { historySeed } = await import('../runtime/store.ts');
-  let entered!: () => void, release!: () => void;
-  const started = new Promise<void>(resolve => { entered = resolve; });
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const session = 'same-session';
-  const original = { async reconcileHistoryIndex() { entered(); await gate; return { historyId: 'old', head: 0, prefixHash: historySeed(session, 'old') }; } };
-  const replacement = { async historyIndexState() { return { historyId: 'new', head: 0, prefixHash: historySeed(session, 'new') }; }, async historyIndexEntries() { return []; } };
-  let current = original as unknown;
-  const partner = { historySession: () => session, get historyStore() { return current; }, historyTurns: () => [], historyFence: async () => {}, subscribeHistory: () => () => {}, streamingReply: () => undefined, snapshot: async () => ({ sessionId: session, messages: [], results: [], hasMore: false, before: null }) } as unknown as Partner;
-  const backend = createCodexChatBackend(partner);
-  const pending = backend.historySync({ kind: 'start', sessionId: session });
-  try {
-    await started; current = replacement; release();
-    await assert.rejects(pending, /session changed|Wrong session/);
-  } finally { release(); await pending.catch(() => {}); }
 });
 
 test('sync subscription retries a raced backend refresh when reply settles during the read', async () => {

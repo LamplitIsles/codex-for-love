@@ -50,8 +50,14 @@ export async function fixture(directoryRoot?: string) {
   };
   let partner: Partner | undefined;
   const requests = async () => {
-    try { return (await readFile(requestsPath, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>); }
-    catch { return []; }
+    let text: string;
+    try { text = await readFile(requestsPath, 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+    const lines = text.split('\n');
+    // The fake may be appending its final line while this snapshot is read.
+    // Ignore that partial line rather than discarding the completed prefix.
+    if (!text.endsWith('\n')) lines.pop();
+    return lines.filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
   };
   return {
     directory, workspace, config, credentials, appServer, requests,

@@ -7,6 +7,7 @@ import { fixtureImage } from './panels-seed.ts';
 import { createCodexChatBackend } from '../runtime/chat.ts';
 import { Store } from '../runtime/store.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 for (const [started, merged] of [[true, false], [false, false], [false, true]] as const) test(`completed image remains before a later native-consumed steer (started=${started}, merged=${merged})`, { timeout: 25_000 }, async t => {
   const f = await fixture();
@@ -67,7 +68,7 @@ for (const [started, merged] of [[true, false], [false, false], [false, true]] a
   }
 });
 
-test('a missing slot between common anchors keeps the existing fallback order', async () => {
+test('a missing local slot does not reorder finalized native items', async () => {
   const f = await fixture();
   const paths = partnerPaths(f.workspace);
   await mkdir(paths.managedRoot, { recursive: true });
@@ -88,10 +89,12 @@ test('a missing slot between common anchors keeps the existing fallback order', 
   ] };
   await writeFile(f.appServer.env.FAKE_SERVER_STATE!, JSON.stringify({ threadId: 'thread-fake', next: 100, turns: [turn] }));
   const partner = await f.createPartner();
+  const reader = await nativeSyncReader(partner);
   try {
-    const messages = (await createCodexChatBackend(partner).read()).messages;
-    const image = messages.find(message => message.imageState === 'ready');
+    await eventually(async () => reader.rows().length === 3);
+    const messages = reader.rows().map(row => ({ id: row.messageId, ...JSON.parse(row.renderJson) }));
+    const image = messages.find(message => message.images?.length);
     assert.ok(image);
-    assert.deepEqual(messages.map(message => message.id), ['first', 'steer', image.id]);
-  } finally { await partner.close(); await f.close(); }
+    assert.deepEqual(messages.map(message => message.id), ['first', image.id, 'steer']);
+  } finally { await reader.close(); await partner.close(); await f.close(); }
 });

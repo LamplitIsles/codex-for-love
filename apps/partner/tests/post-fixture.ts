@@ -22,7 +22,8 @@ export async function postService() {
   const bytes = Buffer.from(examples.upload.body_base64, 'base64');
   const assetBytes = new Map<string,Buffer>();
   const active = new Set<McpServer>();
-  let assetMode: 'normal' | 'fail' | 'redirect' | 'stall' | 'oversize' | 'mime' | 'corrupt' = 'normal';
+  let assetMode: 'normal' | 'fail' | 'redirect' | 'stall' | 'hold' | 'oversize' | 'mime' | 'corrupt' = 'normal';
+  let releaseAsset: (() => void) | undefined;
   let redirectTo = 'http://127.0.0.1:1/token-leak';
   let accountMode: LookupMode = 'normal';
   let conversationMode: LookupMode = 'normal';
@@ -42,6 +43,11 @@ export async function postService() {
       if (assetMode === 'fail') { res.writeHead(503).end(); return; }
       if (assetMode === 'redirect') { res.writeHead(302, { location: redirectTo }).end(); return; }
       if (assetMode === 'stall') { res.writeHead(200, { 'content-type': 'image/png' }); res.write(bytes.subarray(0,8)); return; }
+      if (assetMode === 'hold') {
+        await new Promise<void>(resolve => { releaseAsset = resolve; res.once('close', resolve); });
+        releaseAsset = undefined;
+        if (res.destroyed) return;
+      }
       if (req.method === 'POST') {
         const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
         if (!Buffer.concat(chunks).equals(bytes)) { res.writeHead(400).end(); return; }
@@ -84,6 +90,7 @@ export async function postService() {
   return {
     endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token, receiver, requests, bytes, assetBytes,
     set assetMode(value: typeof assetMode) { assetMode = value; },
+    releaseAsset() { releaseAsset?.(); },
     set redirectTo(value: string) { redirectTo = value; },
     get assetOpen() { return assetOpen; },
     get conversationOpen() { return conversationOpen; },

@@ -25,7 +25,7 @@ export function createChatSyncPush(config: S2Config, storeId: string, request: t
 }
 
 /** Use the official pull provider and a single controlled, conditional writer. */
-export async function openChatSyncWriter(config: S2Config, storeId: string, directory: string, onConflict?: () => void, request: typeof fetch = fetch) {
+export async function openChatSyncWriter(config: S2Config, storeId: string, directory: string, onConflict?: () => void, request: typeof fetch = fetch, holdPush = false) {
   if (!/^[a-zA-Z0-9_-]{1,100}$/u.test(storeId)) throw new Error('Invalid sync store');
   const create = async (url: string, headers: Record<string, string>, value: unknown) => {
     const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(value) });
@@ -37,6 +37,11 @@ export async function openChatSyncWriter(config: S2Config, storeId: string, dire
   await create(getBasinUrl(config, '/streams'), headers, { stream: storeId });
   await privateChatSyncDirectory(directory);
   const append = createChatSyncPush(config, storeId, request);
+  // A checkpoint-free installation can contain an unconfirmed local tail.
+  // Pull and inspect it before allowing the adapter to resume any push.
+  let releasePush!: (allowed: boolean) => void;
+  const pushGate = new Promise<boolean>(resolve => { releasePush = resolve; });
+  if (!holdPush) releasePush(true);
   const secretPath = `/${randomBytes(32).toString('hex')}`;
   const proxy = createServer(async (request, response) => {
     try {
@@ -54,7 +59,7 @@ export async function openChatSyncWriter(config: S2Config, storeId: string, dire
     const official = makeSyncBackend({ endpoint: `http://127.0.0.1:${address.port}${secretPath}` });
     const backend: typeof official = args => official(args).pipe(Effect.map(sync => ({ ...sync,
       push: batch => Effect.tryPromise({
-        try: async () => { await append.push(batch); },
+        try: async () => { if (!await pushGate) throw new Error('Chat sync writer closed'); await append.push(batch); },
         catch: cause => {
           if (cause instanceof Error && (cause.message === 'S2 predecessor mismatch' || cause.message === 'Non-contiguous sync batch' || cause.message === 'Previous S2 push is unresolved')) onConflict?.();
           return new UnknownError({ cause });
@@ -65,7 +70,8 @@ export async function openChatSyncWriter(config: S2Config, storeId: string, dire
       clientId: 'cfl-chat-writer', sessionId: 'cfl-chat-writer', storage: { type: 'fs', baseDirectory: directory },
       sync: { backend },
     }) });
-    return { store, get ready() { return append.ready; }, async close() {
+    return { store, releasePush() { releasePush(true); }, get ready() { return append.ready; }, async close() {
+      releasePush(false);
       try { await store.shutdownPromise(); }
       finally { proxy.closeAllConnections(); await new Promise<void>((resolve, reject) => proxy.close(error => error ? reject(error) : resolve())); }
     } };

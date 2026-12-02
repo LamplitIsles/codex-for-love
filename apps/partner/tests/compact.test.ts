@@ -4,9 +4,43 @@ import { randomUUID } from 'node:crypto';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fixture, eventually } from './fixture.ts';
 import { createWebServer } from './web-server.ts';
+import { partnerPaths } from '../runtime/storage-paths.ts';
+
+for (const legacy of [false, true]) test(`${legacy ? 'existing' : 'new'} database keeps its compaction table state across native compaction and restart`, async () => {
+  const f = await fixture();
+  const paths = partnerPaths(f.workspace);
+  await fsPromises.mkdir(paths.managedRoot, { recursive: true });
+  if (legacy) {
+    const db = new DatabaseSync(paths.database);
+    try {
+      db.exec("CREATE TABLE compact_boundaries (id TEXT PRIMARY KEY, anchor_id TEXT, position TEXT NOT NULL, time INTEGER NOT NULL)");
+      db.prepare('INSERT INTO compact_boundaries VALUES (?, ?, ?, ?)').run('legacy-boundary', 'legacy-source', 'after', 1234);
+    } finally { db.close(); }
+  }
+  let partner = await f.createPartner();
+  try {
+    const sessionId = partner.historySession();
+    await partner.compact();
+    await eventually(async () => (await partner.snapshot()).lifecycle.latest?.status === 'complete');
+    assert.equal((await f.requests()).filter(request => request.method === 'thread/compact/start').length, 1);
+    await partner.close(); partner = await f.createPartner();
+    assert.equal(partner.historySession(), sessionId);
+    await partner.close();
+    const db = new DatabaseSync(paths.database, { readOnly: true });
+    try {
+      const exists = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'compact_boundaries'").get();
+      assert.equal(exists, legacy);
+      if (legacy) {
+        const rows = db.prepare('SELECT id, anchor_id, position, time FROM compact_boundaries').all();
+        assert.deepEqual(rows.map(row => [row.id, row.anchor_id, row.position, row.time]), [['legacy-boundary', 'legacy-source', 'after', 1234]]);
+      }
+    } finally { db.close(); }
+  } finally { await partner.close(); await f.close(); }
+});
 
 test('accepted compaction never reports failure while native completion is still pending', async (t) => {
   const f = await fixture();
@@ -46,7 +80,6 @@ for (const status of ['failed', 'interrupted']) {
       const partner = await f.createPartner();
       await partner.compact();
       await eventually(async () => (await partner.snapshot()).lifecycle.latest?.status === 'failed');
-      assert.equal((await partner.snapshot()).compactions.length, 0);
     } finally { await f.close(); }
   });
 }

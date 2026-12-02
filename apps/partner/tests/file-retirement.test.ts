@@ -33,7 +33,7 @@ test('one Store holds the private file journal owner lock until close', async ()
   const f = await setup(); let closed = false;
   try {
     assert.equal(await f.store.fileReservation(crypto.randomUUID(), 'owner', 'session'), undefined);
-    assert.throws(() => new Store(f.path), /locked/i);
+    assert.throws(() => new Store(f.path), /Another session store writer is active/);
     await f.store.close(); closed = true;
     const reopened = new Store(f.path); await reopened.close();
   } finally { if (!closed) await f.store.close(); await rm(f.dir, { recursive: true, force: true }); }

@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { createWebServer } from './web-server.ts';
 import { fixture, eventually } from './fixture.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=';
 const photo = { type: 'image' as const, mediaType: 'image/png' as const, name: 'sample.png', data: png };
@@ -18,6 +19,7 @@ test('native localImage input is admitted once, keeps visible text clean, and su
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const url = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
   const id = randomUUID();
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   try {
     await partner.submit(id, '', [photo]);
     await eventually(async () => ((await partner.snapshot()).results?.[0]?.answers.length ?? 0) > 0);
@@ -35,11 +37,14 @@ test('native localImage input is admitted once, keeps visible text clean, and su
     assert.equal((await stat(path)).isFile(), true);
     await partner.close();
     const reopened = await f.createPartner();
-    const afterRefresh = await reopened.snapshot();
-    assert.equal(afterRefresh.messages[0]?.input, '');
-    assert.equal(afterRefresh.messages[0]?.inputImages.length, 1);
-    assert.match(afterRefresh.results?.[0]?.answers.join('\n\n') ?? '', /^fixture reply/);
-  } finally { await app.close(); await f.close(); }
+    reader = await nativeSyncReader(reopened);
+    await eventually(async () => reader!.rows().some(row => row.messageId === id)
+      && reader!.rows().some(row => row.role === 'agent' && !!row.text));
+    const restored = reader.rows().find(row => row.messageId === id)!;
+    assert.equal(restored.text, '');
+    assert.equal(JSON.parse(restored.renderJson).images.length, 1);
+    assert.equal(JSON.parse(restored.renderJson).images[0].attachmentId, image.id);
+  } finally { await reader?.close(); await app.close(); await f.close(); }
 });
 
 test('invalid image bytes are rejected before native turn admission', async () => {

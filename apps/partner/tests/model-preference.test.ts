@@ -12,6 +12,7 @@ import { event, postService } from './post-fixture.ts';
 import { createAlarm } from '../runtime/alarms.ts';
 import { Store } from '../runtime/store.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 const sol = 'gpt-6.1-sol', terra = 'gpt-6.1-terra';
 const allowed = async () => true;
@@ -70,6 +71,7 @@ test('strict authenticated same-origin API returns confirmed snapshots and nativ
 
 test('model and Fast persist on explicit native turns and same-thread resume', async () => {
   const f = await fixture(); let partner = await f.createPartner();
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   await eventually(async () => !(await partner.models()).busy);
   try {
     await partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit);
@@ -81,7 +83,9 @@ test('model and Fast persist on explicit native turns and same-thread resume', a
     assert.equal((start.params as { serviceTierForTurn: string }).serviceTierForTurn, 'default');
     await partner.close(); partner = await f.createPartner();
     assert.equal((await partner.models()).currentModel, terra); assert.equal((await partner.models()).fast, false);
-    assert.deepEqual((await partner.snapshot()).results, before.results);
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => reader!.rows().some(row => row.messageId === id)
+      && reader!.rows().some(row => row.role === 'agent' && !!row.text));
     const resume = (await f.requests()).find(r => r.method === 'thread/resume')!;
     assert.equal((resume.params as { model: string }).model, terra);
     assert.equal((resume.params as { serviceTier: string }).serviceTier, 'default');
@@ -92,7 +96,7 @@ test('model and Fast persist on explicit native turns and same-thread resume', a
     assert.equal((starts.at(-1)!.params as { model: string }).model, sol);
     assert.equal((starts.at(-1)!.params as { serviceTierForTurn: string }).serviceTierForTurn, 'priority');
     assert.equal((await f.requests()).filter(r => r.method === 'thread/start').length, 1);
-  } finally { await f.close(); }
+  } finally { await reader?.close(); await f.close(); }
 });
 
 test('busy turn, pending human admission, compaction, stale concurrent selection and revoked commit cannot change preference', async () => {
@@ -265,10 +269,11 @@ test('ambiguous durable human input blocks model/Fast through restart until nati
     ] });
     await writeFile(f.appServer.env.FAKE_SERVER_STATE!, JSON.stringify(state));
     partner = await f.createPartner();
+    await partner.historyIdle();
     assert.equal((await partner.models()).busy, false);
     const result = await partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit);
     assert.equal(result.currentModel, terra); assert.equal(result.fast, false);
-    assert.equal((await partner.snapshot()).messages.filter(message => message.id === id).length, 1);
+    assert.equal((await partner.historyStore.inputSegment(id))?.item_id, 'reconciled-user');
     assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1, 'reconciliation must not replay the input');
   } finally { await f.close(); }
 });

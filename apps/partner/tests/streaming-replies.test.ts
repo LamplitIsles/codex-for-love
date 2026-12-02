@@ -1,4 +1,3 @@
-import { startMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { once } from 'node:events';
@@ -9,6 +8,7 @@ import { createWebServer } from './web-server.ts';
 import { createCodexChatBackend } from '../runtime/chat.ts';
 import { Store } from '../runtime/store.ts';
 import { fixture, eventually } from './fixture.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 function activePreview(view: ChatView | undefined) {
   const message = view?.messages.find(item => item.textState === 'streaming');
@@ -18,6 +18,7 @@ function activePreview(view: ChatView | undefined) {
 for (const mode of ['read'] as const) test(`${mode}: native completion during the receipt lookup keeps both messages`, async () => {
   const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
   const partner = await f.createPartner(), backend = createCodexChatBackend(partner);
+  const reader = await nativeSyncReader(partner);
   const original = partner.chatVisible;
   let entered!: () => void, release!: () => void, armed = false;
   const reading = new Promise<void>(resolve => { entered = resolve; });
@@ -30,7 +31,6 @@ for (const mode of ['read'] as const) test(`${mode}: native completion during th
     await f.streamCommand({ action: 'advance', text: 'partial' });
     await eventually(async () => partner.streamingReply()?.text === 'partial');
     const first = await backend.read();
-    await startMessages(backend);
     const replyId = activePreview(first)!.id;
     partner.chatVisible = async id => {
       if (armed) { armed = false; entered(); await gate; }
@@ -45,14 +45,16 @@ for (const mode of ['read'] as const) test(`${mode}: native completion during th
     release();
     const middle = await pending;
     const last = await read();
-    assert.deepEqual([first, middle, last].map(view => view.messages.map(message => message.id)),
-      [[operationId, replyId], [operationId, replyId], [operationId, replyId]]);
-    assert.equal(middle.messages[1]?.text, 'partial and complete');
-    assert.equal(middle.messages[1]?.textState, 'complete');
+    assert.deepEqual(first.messages.map(message => message.id), [operationId, replyId]);
+    assert.equal(middle.messages.some(message => message.textState === 'streaming'), false);
+    assert.equal(last.messages.some(message => message.textState === 'streaming'), false);
+    await eventually(async () => reader.rows().some(row => row.messageId === replyId));
+    assert.equal(reader.rows().filter(row => row.messageId === replyId).map(row => row.text).join(''), 'partial and complete');
   } finally {
     release();
     if (pending) await pending.catch(() => {});
     partner.chatVisible = original;
+    await reader.close();
     await f.close();
   }
 });
@@ -72,7 +74,6 @@ for (const mode of ['read'] as const) test(`${mode}: completion between the snap
     await f.streamCommand({ action: 'advance', text: 'Partial answer' });
     await eventually(async () => partner.streamingReply()?.text === 'Partial answer');
     const first = await backend.read();
-    await startMessages(backend);
     const preview = activePreview(first)!;
     assert.deepEqual(first.messages.map(message => message.id), [operationId, preview.id]);
     Store.prototype.completedChatItems = async function (turnId) {
@@ -152,6 +153,7 @@ test('final native body completes atomically on the shared socket while executio
 for (const ending of ['complete', 'stop', 'fail'] as const) test(`held official answer deltas: last observer reconnect, ${ending}, stale events and restart`, async () => {
   const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
   let partner = await f.createPartner();
+  let reader = await nativeSyncReader(partner);
   const app = createWebServer(partner, join(f.directory, 'assets'));
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const port = (app.server.address() as { port: number }).port;
@@ -180,7 +182,7 @@ for (const ending of ['complete', 'stop', 'fail'] as const) test(`held official 
     assert.equal((await partner.snapshot()).results.some(r => r.completedMessages.length > 0), false);
     assert.equal((await client.lookup(input.operationId))?.state, 'submitted');
     assert.equal(JSON.stringify(await createCodexChatBackend(partner).read()).includes('CFL_REASONING_PRIVATE_SENTINEL'), false);
-    assert.equal(JSON.stringify(await startMessages(client)).includes('CFL_REASONING_PRIVATE_SENTINEL'), false);
+    assert.equal(JSON.stringify(reader.rows()).includes('CFL_REASONING_PRIVATE_SENTINEL'), false);
     const starts = (await f.requests()).filter(r => r.method === 'turn/start').length;
     client.close(); view = undefined;
     await eventually(async () => app.chatSockets.clients.size === 0);
@@ -195,12 +197,11 @@ for (const ending of ['complete', 'stop', 'fail'] as const) test(`held official 
     else await f.streamCommand({ action: ending, text: '第一行。同行第二句。\r\n第二行继续完成' });
     await eventually(async () => view?.activeTurnId === null && !activePreview(view));
     if (ending === 'complete') {
-      await eventually(async () => !!view?.messages.some(m => m.id === itemId));
-      assert.equal(view!.messages.find(m => m.id === itemId)!.text, '第一行。同行第二句。\r\n第二行继续完成');
-      assert.equal(view!.messages.filter(m => m.id === itemId).length, 1);
+      await eventually(async () => reader.rows().some(row => row.messageId === itemId));
+      assert.equal(reader.rows().filter(row => row.messageId === itemId).map(row => row.text).join(''), '第一行。同行第二句。\r\n第二行继续完成');
     } else {
       assert.equal(view!.messages.some(m => m.id === itemId), false);
-      assert.ok(view!.messages.some(m => m.role === 'notice'));
+      await eventually(async () => reader.rows().some(row => row.turnId === turnId && row.role === 'notice'));
     }
     await delta(view!.sessionId, turnId, itemId, 'late secret');
     await event('item/started', { threadId: view!.sessionId, turnId, startedAtMs: Date.now(), item: { type: 'agentMessage', id: itemId, text: 'late secret', phase: 'final_answer', memoryCitation: null, delivery: null, questions: null } });
@@ -215,17 +216,22 @@ for (const ending of ['complete', 'stop', 'fail'] as const) test(`held official 
     await delta(view!.sessionId, turnId, itemId, 'old attempt secret');
     await partner.snapshot(); assert.equal(partner.streamingReply()?.id, retry.id); assert.equal(partner.streamingReply()?.text, 'new attempt');
     await partner.chatStop(retry.turnId);
-    client.close(); await app.close(); appClosed = true; partner = await f.createPartner();
+    client.close(); await reader.close(); await app.close(); appClosed = true; partner = await f.createPartner();
+    reader = await nativeSyncReader(partner);
     const reopened = await createCodexChatBackend(partner).read();
     assert.equal(reopened.streamingReply, undefined);
-    assert.equal(reopened.messages.filter(m => m.role === 'agent').length, ending === 'complete' ? 1 : 0);
+    if (ending === 'complete') await eventually(async () => reader.rows().some(row => row.messageId === itemId));
+    const restored = reader.rows().filter(row => row.messageId === itemId);
+    assert.equal(restored.length > 0, ending === 'complete');
+    assert.equal(new Set(restored.map(row => row.segmentIndex)).size, restored.length);
     assert.equal(await partner.chatVisible(input.operationId), true);
-  } finally { client.close(); if (!appClosed) await app.close(); await f.close(); }
+  } finally { client.close(); await reader.close(); if (!appClosed) await app.close(); await f.close(); }
 });
 
 for (const ending of ['complete', 'stop', 'fail'] as const) test(`native body evidence: commentary, unknown phase, stale items, delayed reads and ${ending}`, async () => {
   const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
   let partner = await f.createPartner();
+  let reader = await nativeSyncReader(partner);
   const backend = createCodexChatBackend(partner);
   const completion = async () => (await backend.read()).replyCompletedTurnId;
   const event = (method: string, params: Record<string, unknown>) => f.streamCommand({ action: 'event', notification: { method, params } });
@@ -288,7 +294,8 @@ for (const ending of ['complete', 'stop', 'fail'] as const) test(`native body ev
     else await f.streamCommand({ action: ending, text: final.text });
     await eventually(async () => (await backend.read()).activeTurnId === null);
     assert.equal(await completion(), undefined);
-    assert.equal((await backend.read()).messages.find(m => m.id === final.id)?.text, final.text);
+    await eventually(async () => reader.rows().some(row => row.messageId === final.id));
+    assert.equal(reader.rows().filter(row => row.messageId === final.id).map(row => row.text).join(''), final.text);
     const oldItem = (await f.nativeState()).streamingItem;
     await partner.submit(crypto.randomUUID(), 'next test-owned body');
     await eventually(async () => (await f.nativeState()).streamingItem !== oldItem);
@@ -297,12 +304,14 @@ for (const ending of ['complete', 'stop', 'fail'] as const) test(`native body ev
     await event('item/completed', completed); await partner.snapshot();
     assert.equal(await completion(), undefined);
     assert.equal(activePreview(await backend.read())?.text, 'next reply');
-    await partner.close(); assert.equal(partner.replyCompletion(), undefined);
+    await reader.close(); await partner.close(); assert.equal(partner.replyCompletion(), undefined);
     partner = await f.createPartner();
+    reader = await nativeSyncReader(partner);
     const restarted = await createCodexChatBackend(partner).read();
     assert.equal(restarted.replyCompletedTurnId, undefined);
-    assert.equal(restarted.messages.find(m => m.id === final.id)?.text, final.text);
-  } finally { await f.close(); }
+    await eventually(async () => reader.rows().some(row => row.messageId === final.id));
+    assert.equal(reader.rows().filter(row => row.messageId === final.id).map(row => row.text).join(''), final.text);
+  } finally { await reader.close(); await f.close(); }
 });
 
 test('new answer ownership clears completion and an independent session never inherits it', async () => {
@@ -336,6 +345,7 @@ test('new answer ownership clears completion and an independent session never in
 test('multiple native answer items retain separate durable messages; commentary/tool work never enters preview', async () => {
   const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
   const partner = await f.createPartner(), backend = createCodexChatBackend(partner);
+  const reader = await nativeSyncReader(partner);
   try {
     await partner.submit(crypto.randomUUID(), 'Test-owned sentence acceptance input');
     await eventually(async () => !!(await f.nativeState()).streamingItem);
@@ -357,13 +367,15 @@ test('multiple native answer items retain separate durable messages; commentary/
     await f.streamCommand({ action: 'complete', text: 'second answer final' });
     await eventually(async () => (await backend.read()).activeTurnId === null);
     const final = await backend.read();
-    assert.equal(final.streamingReply, undefined); assert.equal(final.messages.filter(m => m.id === first.id).length, 1);
-    assert.equal(final.messages.find(m => m.id === second.id)?.text, 'second answer final');
+    assert.equal(final.streamingReply, undefined);
+    await eventually(async () => reader.rows().some(row => row.messageId === first.id) && reader.rows().some(row => row.messageId === second.id));
+    assert.equal(reader.rows().filter(row => row.messageId === first.id).map(row => row.text).join(''), 'first answer');
+    assert.equal(reader.rows().filter(row => row.messageId === second.id).map(row => row.text).join(''), 'second answer final');
     assert.equal(final.messages.some(m => m.thinking), false);
     // Existing completed commentary remains visible; the new preview never discloses it.
-    assert.ok(final.messages.some(m => m.text === 'private commentary sentinel'));
-    await partner.close(); assert.equal(partner.streamingReply(), undefined);
-  } finally { await f.close(); }
+    assert.ok(reader.rows().some(row => row.text === 'private commentary sentinel'));
+    assert.equal(partner.streamingReply(), undefined);
+  } finally { await reader.close(); await f.close(); }
 });
 
 test('closing the last socket during initial native read releases its eventual subscription', async () => {

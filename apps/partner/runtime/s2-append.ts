@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { chunkEventsForS2, type ApiSchema } from '@livestore/sync-s2';
 import { getBasinUrl, getPushHeaders, type S2Config } from '@livestore/sync-s2/s2-proxy-helpers';
+import { createS2Records, type S2Record } from './s2-records.ts';
 
 type Batch = ApiSchema.PushPayload['batch'];
-type RecordAt = { seq_num: number; body: string; headers?: unknown[] };
 
 /** One writer owns the stream. A retry can only claim an identical tail batch. */
 export function createS2Appender(config: S2Config, storeId: string, request: typeof fetch = fetch) {
@@ -12,29 +12,8 @@ export function createS2Appender(config: S2Config, storeId: string, request: typ
   const headers = getPushHeaders(config);
   let chain = Promise.resolve();
   let unresolved: { fingerprint: string; batch: Batch; next: number } | undefined;
-  const readJson = async (path: string) => {
-    const result = await request(path, { headers: { ...headers, accept: 'application/json' } });
-    if (!result.ok) throw new Error('S2 read failed');
-    return await result.json() as unknown;
-  };
-  const read = async (start: number, count: number): Promise<RecordAt[]> => {
-    if (!count) return [];
-    const params = new URLSearchParams({ seq_num: String(start), count: String(count), wait: '0' });
-    const value = await readJson(`${url}?${params}`) as { records?: unknown };
-    if (!Array.isArray(value?.records) || value.records.length !== count) throw new Error('Incomplete S2 read');
-    return value.records.map((record: unknown, i: number) => {
-      const r = record as RecordAt;
-      if (!r || r.seq_num !== start + i || typeof r.body !== 'string' || (r.headers !== undefined && !Array.isArray(r.headers))) throw new Error('Invalid S2 record');
-      return r;
-    });
-  };
-  const tailNumber = async () => {
-    const value = await readJson(`${url}/tail`) as { tail?: { seq_num?: unknown } };
-    const tail = value?.tail?.seq_num;
-    if (typeof tail !== 'number' || !Number.isSafeInteger(tail) || tail < 0) throw new Error('Invalid S2 tail');
-    return tail;
-  };
-  const matches = (records: RecordAt[], events: Batch) => records.length === events.length && records.every((record, index) => {
+  const { tail: tailNumber, read } = createS2Records(config, storeId, request);
+  const matches = (records: S2Record[], events: Batch) => records.length === events.length && records.every((record, index) => {
     try { return (!record.headers || record.headers.length === 0) && isDeepStrictEqual(JSON.parse(record.body), JSON.parse(JSON.stringify(events[index]))); }
     catch { return false; }
   });
@@ -49,6 +28,18 @@ export function createS2Appender(config: S2Config, storeId: string, request: typ
   };
   const append = async (batch: Batch, state: { next: number }) => {
     for (let i = 1; i < batch.length; i++) if (batch[i]!.parentSeqNum !== batch[i - 1]!.seqNum || batch[i]!.clientId !== batch[0]!.clientId) throw new Error('Non-contiguous sync batch');
+    // LiveStore can queue a longer batch while an earlier, overlapping batch
+    // is being appended. Locate its candidate prefix using the actual last
+    // physical record, then compare every encoded event at the current tail.
+    // Logical sequence numbers do not identify physical positions.
+    if (state.next === 0 && batch.length) {
+      const tail = await tailNumber();
+      if (tail) {
+        const last = await read(tail - 1, 1);
+        const index = batch.findIndex(event => matches(last, [event]));
+        if (index >= 0 && await hasPrefixAtTail(batch, index + 1, tail)) state.next = index + 1;
+      }
+    }
     for (const chunk of chunkEventsForS2(batch.slice(state.next))) {
       const events = chunk.events;
       const tail = await tailNumber();

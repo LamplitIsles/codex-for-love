@@ -1,4 +1,3 @@
-import { olderMessages } from './history-test-helpers.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -13,6 +12,7 @@ import { A2UI_BASIC_CATALOG_ID, validateA2UISurface, workspaceMediaUrl, type Cha
 import { openChat } from '@lamplit/contracts/client';
 import { fixture, eventually } from './fixture.ts';
 import { createWebServer } from './web-server.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 // Test-owned contract example; no upstream fixture or unpublished build is used.
 const surface = { version: '1.0', createSurface: { surfaceId: 'test', catalogId: A2UI_BASIC_CATALOG_ID, components: [
@@ -67,21 +67,19 @@ test('published shared host preserves valid and damaged UI through history, reco
     let previous: unknown;
     for (let restart = 0; restart < 2; restart++) {
       const partner = await f.createPartner(), app = createWebServer(partner, join(f.directory, 'assets'));
+      const reader = await nativeSyncReader(partner);
       app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
       const url = `ws://127.0.0.1:${(app.server.address() as { port: number }).port}/api/chat/socket`;
       let view: ChatView | undefined;
       const connect = () => openChat(new WebSocket(url), value => { view = value; }, () => {});
       let client = await connect();
       try {
-        await eventually(async () => !!view?.before);
-        const messages = [...view!.messages]; let cursor = view!.before;
-        while (cursor) {
-          const retained = cursor, page = await olderMessages(client, retained);
-          assert.ok(page.messages.length && page.messages.length <= 128);
-          client.close(); view = undefined; client = await connect(); await eventually(async () => !!view);
-          assert.deepEqual(await olderMessages(client, retained), page);
-          messages.unshift(...page.messages); cursor = page.before;
-        }
+        await eventually(async () => !!view && ['first-input', 'after', 'input-39'].every(id => reader.rows().some(row => row.messageId === id)));
+        assert.equal(view!.before, null);
+        const messages = reader.rows().map(row => ({ id: row.messageId, role: row.role, text: row.text,
+          operationId: row.operationId, turnId: row.turnId, createdAt: row.createdAt, ...JSON.parse(row.renderJson) }));
+        client.close(); view = undefined; client = await connect(); await eventually(async () => !!view);
+        assert.equal(view!.before, null);
         const mixed = messages.filter(message => message.turnId === turnId);
         assert.deepEqual(mixed.map(message => message.id), ['first-input', 'before', uiId(turnId, 'good'), uiId(turnId, 'bad'), uiId(turnId, 'too-large-ui'), uiId(turnId, 'oversized'), 'after']);
         assert.deepEqual(validateA2UISurface(mixed[2]!.ui), surface);
@@ -92,7 +90,7 @@ test('published shared host preserves valid and damaged UI through history, reco
         assert.equal(JSON.stringify(messages).includes('PRIVATE_'), false);
         assert.equal(new Set(messages.map(message => message.id)).size, messages.length);
         if (previous) assert.deepEqual(messages, previous); previous = messages;
-      } finally { client.close(); await app.close(); }
+      } finally { client.close(); await reader.close(); await app.close(); }
     }
   } finally { await f.close(); }
 });

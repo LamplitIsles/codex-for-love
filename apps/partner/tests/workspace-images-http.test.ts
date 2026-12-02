@@ -21,6 +21,7 @@ test('authenticated native workspace-image HTTP preserves literal paths, current
   const url = (path: string) => `${origin}${WORKSPACE_IMAGE_PATH}?${new URLSearchParams({ path })}`;
   try {
     assert.equal((await createCodexChatBackend(partner).read()).capabilities.workspaceImages, true);
+    await partner.historyIdle();
     const initialLibrary = await partner.conversationImages({});
     for (const name of ['relative.png', '图片 space.png', 'literal%20.png', 'literal%2F.png', 'literal%ZZ.png']) {
       await writeFile(join(f.workspace, name), bytes);

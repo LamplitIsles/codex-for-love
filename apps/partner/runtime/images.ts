@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile, lstat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, mkdir, readFile, unlink, writeFile, lstat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 interface ImageAttachmentLimits {
@@ -132,6 +132,7 @@ export async function materializeGeneratedImage(
   workspace: string,
   operationId: string,
   item: { id?: unknown; savedPath?: unknown; result?: unknown },
+  known?: MaterializedGeneratedImage,
 ): Promise<MaterializedGeneratedImage | undefined> {
   const itemId = typeof item.id === 'string' ? item.id : '';
   if (!itemId) return undefined;
@@ -145,6 +146,7 @@ export async function materializeGeneratedImage(
   }
   if (!data) return undefined;
   const id = createHash('sha256').update(data).digest('hex');
+  if (known?.id === id && known.operation_id === operationId) return known;
   const path = generatedPath(workspace, id);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   try {
@@ -152,16 +154,18 @@ export async function materializeGeneratedImage(
     if (!Buffer.from(existing).equals(Buffer.from(data))) throw new Error(`Generated attachment path already contains different bytes: ${path}`);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const temporary = `${path}.${randomUUID()}.tmp`;
     try {
-      await writeFile(path, data, { flag: 'wx', mode: 0o600 });
-    } catch (writeError) {
-      // Realtime item and final-turn reconciliation may reach the same
-      // content-addressed artifact concurrently. The winner is authoritative
-      // only when its bytes are exactly the expected generated image.
-      if ((writeError as NodeJS.ErrnoException).code !== 'EEXIST') throw writeError;
-      const existing = await readFile(path);
-      if (!Buffer.from(existing).equals(Buffer.from(data))) throw writeError;
-    }
+      await writeFile(temporary, data, { flag: 'wx', mode: 0o600 });
+      try { await link(temporary, path); }
+      catch (writeError) {
+        // Concurrent projections may publish the same content address. The
+        // winning file is complete before it becomes visible at that path.
+        if ((writeError as NodeJS.ErrnoException).code !== 'EEXIST') throw writeError;
+        const existing = await readFile(path);
+        if (!Buffer.from(existing).equals(Buffer.from(data))) throw writeError;
+      }
+    } finally { await unlink(temporary).catch(() => undefined); }
   }
   return { id, operation_id: operationId, name: `image-${itemId.slice(0, 12)}.png`, media_type: 'image/png', path };
 }

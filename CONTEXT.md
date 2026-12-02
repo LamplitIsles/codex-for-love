@@ -89,6 +89,14 @@ _Avoid_: workspace file browser, saved-media collection
 
 **Sticker（表情）**:
 An image used as an expressive message by the Human or Partner. A Sticker may come from a Sticker pack, a conversation image, or an individual upload.
+
+Chat history displays the image referenced by the message. The link to a Sticker
+catalogue entry lets a participant save and reuse that Sticker in Favorite
+Stickers. Viewing the image or its thumbnail does not require a catalogue
+lookup, a matching Sticker version, or a comparison with another copy of the
+PNG. Two catalogue entries can share the same PNG: the choice matters when
+saving a specific Sticker, while both entries display the same picture.
+
 _Avoid_: emoji reaction, Chat Image Library entry
 
 **Sticker pack（表情包）**:

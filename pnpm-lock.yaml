@@ -86,9 +86,6 @@ importers:
       ws:
         specifier: 8.22.0
         version: 8.22.0
-      yaml:
-        specifier: ^2.9.1
-        version: 2.9.1
       yauzl:
         specifier: 3.2.0
         version: 3.2.0
@@ -5147,7 +5144,8 @@ snapshots:
 
   ws@8.23.1: {}
 
-  yaml@2.9.1: {}
+  yaml@2.9.1:
+    optional: true
 
   yauzl@3.2.0:
     dependencies:

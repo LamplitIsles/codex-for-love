@@ -16,6 +16,7 @@ import { imagePath } from '../runtime/images.ts';
 import { stageTestFiles } from './file-fixture.ts';
 import { createCodexChatBackend } from '../runtime/chat.ts';
 import { Store } from '../runtime/store.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 test('legacy Human drafts remain stored but are not exposed as recovery or history', async () => {
   const f = await fixture(); let partner = await f.createPartner();
@@ -34,7 +35,11 @@ test('legacy Human drafts remain stored but are not exposed as recovery or histo
     const view = await createCodexChatBackend(partner).read();
     assert.equal('recovery' in view, false);
     assert.equal(view.messages.some(message => message.id === oldId), false);
-    assert.ok(view.messages.some(message => message.id === accepted.operationId));
+    const reader = await nativeSyncReader(partner);
+    try {
+      await eventually(async () => reader.rows().some(row => row.messageId === accepted.operationId));
+      assert.equal(reader.rows().some(row => row.messageId === oldId), false);
+    } finally { await reader.close(); }
     await partner.close();
     const reopened = new Store(partnerPaths(f.workspace).database);
     try { assert.equal((await reopened.inputPayload(oldId))?.input, 'old Human draft'); }
@@ -56,7 +61,7 @@ test('native Human file text is confirmed and projects the exact original and at
     const input = { operationId, text: original, files: staged.files.map(file => file.ref) };
     await partner.submitNativeDelivery(input);
     await eventually(async () => (await partner.lookupNativeDelivery(operationId))?.state === 'submitted');
-    assert.ok(events.some(event => event.receipt.operationId === operationId && event.receipt.attempt === 1 && event.receipt.state === 'submitted'));
+    await eventually(async () => events.some(event => event.receipt.operationId === operationId && event.receipt.attempt === 1 && event.receipt.state === 'submitted'));
     const call = (await f.requests()).find(r => r.method === 'turn/start')!;
     const params = call.params as { clientUserMessageId: string; input: Array<{ type: string; text?: string }>; additionalContext?: Record<string, unknown> };
     assert.equal(params.clientUserMessageId, operationId);
@@ -80,12 +85,15 @@ test('native Human file text is confirmed and projects the exact original and at
 test('file-only Human input and an identical repeated file suffix preserve the exact body', async () => {
   const f = await fixture(); let partner = await f.createPartner();
   const sessionId = (await partner.snapshot()).sessionId;
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   try {
+    reader = await nativeSyncReader(partner);
     const id = crypto.randomUUID(), staged = await stageTestFiles(partner, sessionId, id, [{ id: 'f', name: '空.txt', mediaType: '', bytes: Buffer.from('x') }]);
     await partner.submitNativeDelivery({ operationId: id, text: '', files: staged.files.map(file => file.ref) });
     await eventually(async () => (await partner.lookupNativeDelivery(id))?.state === 'submitted');
-    let message = (await createCodexChatBackend(partner).read()).messages.find(value => value.operationId === id)!;
-    assert.equal(message.text, ''); assert.equal(message.files?.[0]?.name, '空.txt');
+    await eventually(async () => reader!.rows().some(row => row.messageId === id));
+    let message = reader.rows().find(row => row.messageId === id)!;
+    assert.equal(message.text, ''); assert.equal(JSON.parse(message.renderJson).files?.[0]?.name, '空.txt');
     await f.holdProvider(false);
     await eventually(async () => !(await partner.snapshot()).typing);
 
@@ -98,11 +106,15 @@ test('file-only Human input and an identical repeated file suffix preserve the e
     const text = `原文 😺\r\n${suffix}${suffix}`;
     await partner.submitNativeDelivery({ operationId: second, text, files: next.files.map(file => file.ref) });
     await eventually(async () => (await partner.lookupNativeDelivery(second))?.state === 'submitted');
-    message = (await createCodexChatBackend(partner).read()).messages.find(value => value.operationId === second)!;
+    await eventually(async () => reader!.rows().some(row => row.messageId === second));
+    message = reader.rows().find(row => row.messageId === second)!;
     assert.equal(message.text, text);
+    await reader.close(); reader = undefined;
     await partner.close(); partner = await f.createPartner();
-    assert.equal((await createCodexChatBackend(partner).read()).messages.find(value => value.operationId === second)?.text, text);
-  } finally { await partner.close(); await f.close(); }
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => reader!.rows().some(row => row.messageId === second));
+    assert.equal(reader.rows().find(row => row.messageId === second)?.text, text);
+  } finally { await reader?.close(); await partner.close(); await f.close(); }
 });
 
 test('file and image steer remains unknown through tampered history and restart, then confirms exact history', async () => {
@@ -154,18 +166,319 @@ test('file and image steer remains unknown through tampered history and restart,
   } finally { await partner.close(); await f.close(); }
 });
 
-test('legacy native history confirms and projects a file-only Human message', async () => {
-  const f = await fixture(); f.appServer.env.FAKE_HISTORY_MODE = 'legacy'; let partner = await f.createPartner();
+test('legacy native history is rejected without replacing the selected thread', async () => {
+  const f = await fixture(); const partner = await f.createPartner();
   try {
-    const sessionId = (await partner.snapshot()).sessionId, operationId = crypto.randomUUID();
-    const staged = await stageTestFiles(partner, sessionId, operationId, [{ id: 'file', name: 'legacy.txt', mediaType: 'text/plain', bytes: Buffer.from('legacy') }]);
-    await partner.submitNativeDelivery({ operationId, text: '', files: staged.files.map(file => file.ref) });
-    await eventually(async () => (await partner.lookupNativeDelivery(operationId))?.state === 'submitted');
-    assert.ok((await f.requests()).some(request => request.method === 'thread/read'));
-    await partner.close(); partner = await f.createPartner();
-    const message = (await createCodexChatBackend(partner).read()).messages.find(value => value.operationId === operationId)!;
-    assert.equal(message.text, ''); assert.equal(message.files?.[0]?.name, 'legacy.txt');
+    const marker = join(f.workspace, '.lamplit', 'thread.json');
+    const before = await readFile(marker, 'utf8');
+    await partner.close();
+    f.appServer.env.FAKE_HISTORY_MODE = 'legacy';
+    await assert.rejects(f.createPartner(), /paginated|migrate-rollouts/i);
+    assert.equal(await readFile(marker, 'utf8'), before);
+    assert.equal((await f.requests()).filter(request => request.method === 'thread/start').length, 1);
+    assert.equal((await f.requests()).filter(request => request.method === 'thread/read').length, 0);
   } finally { await partner.close(); await f.close(); }
+});
+
+test('a located unknown delivery uses keyed native evidence and validates its content', async t => {
+  const f = await fixture(); let partner = await f.createPartner();
+  const operationId = crypto.randomUUID();
+  const path = f.appServer.env.FAKE_SERVER_CONTROL!;
+  try {
+    await partner.submitNativeDelivery({ operationId, text: 'located input' });
+    await eventually(async () => (await partner.lookupNativeDelivery(operationId))?.state === 'submitted');
+    await eventually(async () => !(await partner.snapshot()).typing);
+    await partner.close();
+    const db = new DatabaseSync(partnerPaths(f.workspace).database);
+    try {
+      assert.ok(db.prepare('SELECT turn_id,item_id FROM input_segments WHERE message_id=?').get(operationId));
+      db.prepare("UPDATE delivery_attempts SET state='unknown' WHERE operation_id=?").run(operationId);
+    } finally { db.close(); }
+    await writeFile(path, JSON.stringify({ historyHydrationHideClientIds: [operationId], hiddenHistoryClientIds: [operationId] }));
+    partner = await f.createPartner();
+    await partner.historyIdle();
+    const before = await f.requests();
+    await writeFile(path, JSON.stringify({ historyContentOverrides: { [operationId]: [{ type: 'text', text: 'different' }] } }));
+    assert.equal(await partner.lookupNativeDelivery(operationId), null);
+    await writeFile(path, '{}');
+    assert.equal((await partner.lookupNativeDelivery(operationId))?.state, 'submitted');
+    const requests = (await f.requests()).slice(before.length);
+    t.diagnostic(`keyed item reads: ${requests.filter(request => request.method === 'thread/items/read').length}; item-list pages: ${requests.filter(request => request.method === 'thread/items/list').length}`);
+    assert.equal(requests.filter(request => request.method === 'thread/items/read').length, 2);
+    assert.equal(requests.filter(request => request.method === 'thread/items/list').length, 0);
+  } finally { await partner.close(); await f.close(); }
+});
+
+test('an unlocated unknown remains unknown beyond the bounded recent evidence', async t => {
+  const f = await fixture(); await f.holdProvider(true); let partner = await f.createPartner();
+  const operationId = crypto.randomUUID(), path = f.appServer.env.FAKE_SERVER_CONTROL!;
+  try {
+    await writeFile(path, JSON.stringify({ hold: true, hiddenHistoryClientIds: [operationId], historyHydrationHideClientIds: [operationId] }));
+    await partner.submitNativeDelivery({ operationId, text: 'old unknown input' });
+    await eventually(() => f.consumed(operationId));
+    await partner.close();
+    const db = new DatabaseSync(partnerPaths(f.workspace).database);
+    try { db.prepare('DELETE FROM input_segments WHERE message_id=?').run(operationId); } finally { db.close(); }
+    partner = await f.createPartner();
+    await writeFile(path, JSON.stringify({ hold: true, historyFillerItems: 101 }));
+    const before = (await f.requests()).length;
+    assert.equal(await partner.lookupNativeDelivery(operationId), null);
+    const allCalls = (await f.requests()).slice(before).filter(request => request.method === 'thread/items/list');
+    const calls = allCalls.filter(request => (request.params as { limit?: number; sortDirection?: string }).limit === 1 && (request.params as { sortDirection?: string }).sortDirection === 'desc');
+    t.diagnostic(`physical item-list requests: ${calls.length} lookup pages, ${allCalls.length - calls.length} concurrent pages`);
+    assert.equal(calls.length, 100);
+    assert.ok(calls.every(request => (request.params as { limit: number; sortDirection: string }).limit === 1 && (request.params as { sortDirection: string }).sortDirection === 'desc'));
+    assert.equal(calls.reduce((count, request) => count + (request.params as { limit: number }).limit, 0), 100);
+    await writeFile(path, JSON.stringify({ hold: true }));
+    assert.equal((await partner.lookupNativeDelivery(operationId))?.state, 'submitted');
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+  } finally { await partner.close(); await f.close(); }
+});
+
+test('unlocated delivery checks large native outputs in small physical pages', async t => {
+  const f = await fixture(); f.appServer.env.FAKE_HISTORY_METRICS = 'true';
+  await f.holdProvider(true); let partner = await f.createPartner();
+  const operationId = crypto.randomUUID(), path = f.appServer.env.FAKE_SERVER_CONTROL!;
+  try {
+    await writeFile(path, JSON.stringify({ hold: true, hiddenHistoryClientIds: [operationId], historyHydrationHideClientIds: [operationId] }));
+    await partner.submitNativeDelivery({ operationId, text: 'synthetic' });
+    await eventually(() => f.consumed(operationId));
+    await partner.close();
+    const db = new DatabaseSync(partnerPaths(f.workspace).database);
+    try { db.prepare('DELETE FROM input_segments WHERE message_id=?').run(operationId); } finally { db.close(); }
+    partner = await f.createPartner();
+    await writeFile(path, JSON.stringify({ hold: true, historyFillerItems: 12, historyFillerOutputBytes: 2 * 1024 * 1024 }));
+    const before = (await f.requests()).length;
+    assert.equal((await partner.lookupNativeDelivery(operationId))?.state, 'submitted');
+    const requests = (await f.requests()).slice(before);
+    const allCalls = requests.filter(row => row.method === 'thread/items/list');
+    const calls = allCalls.filter(row => (row.params as { limit?: number; sortDirection?: string }).limit === 1 && (row.params as { sortDirection?: string }).sortDirection === 'desc');
+    assert.equal(calls.length, 13); assert.ok(calls.every(row => (row.params as { limit: number }).limit === 1));
+    const ids = new Set(calls.map(row => row.id));
+    const allResponses = requests.filter(row => row.fixtureResponseMethod === 'thread/items/list');
+    const sizes = allResponses.filter(row => ids.has(row.fixtureResponseId)).map(row => Number(row.fixtureResponseBytes));
+    assert.equal(sizes.length, 13); assert.ok(Math.max(...sizes) < 2 * 1024 * 1024 + 4096);
+    assert.ok(sizes.reduce((sum, size) => sum + size, 0) > 24 * 1024 * 1024);
+    assert.equal((await f.requests()).filter(row => row.method === 'turn/start').length, 1);
+    t.diagnostic(`lookup: ${sizes.length} physical responses, ${sizes.reduce((sum, size) => sum + size, 0)} bytes, max ${Math.max(...sizes)}; all callers: ${allCalls.length} requests, ${allResponses.reduce((sum, row) => sum + Number(row.fixtureResponseBytes), 0)} response bytes; 12 synthetic tool outputs are 2 MiB each`);
+  } finally { await partner.close(); await f.close(); }
+});
+
+test('concurrent lookups share in-flight pages for the same unknown attempt', async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true'; f.appServer.env.FAKE_DELAY_STEER_ITEM = 'true';
+  const path = f.appServer.env.FAKE_SERVER_CONTROL!, first = crypto.randomUUID(), second = crypto.randomUUID();
+  const control = async (value: object) => { await writeFile(`${path}.next`, JSON.stringify(value)); await rename(`${path}.next`, path); };
+  await control({ hold: true });
+  const beforeStart = (await f.requests()).length, partner = await f.createPartner();
+  const original = Store.prototype.inputSegment;
+  let a: Promise<unknown> | undefined, b: Promise<unknown> | undefined;
+  try {
+    const globalReads = (rows: Awaited<ReturnType<typeof f.requests>>) => rows.filter(row => row.method === 'thread/items/list' && !(row.params as { turnId?: string }).turnId);
+    assert.equal(globalReads((await f.requests()).slice(beforeStart)).length, 0);
+    const beforeSend = (await f.requests()).length;
+    await partner.submitNativeDelivery({ operationId: first, text: 'synthetic' });
+    await eventually(async () => (await partner.historyStore.deliveryAttempt(first, partner.historySession()))?.state === 'accepted');
+    await partner.historyFence();
+    assert.equal(globalReads((await f.requests()).slice(beforeSend)).length, 0);
+    await control({ hold: true, hiddenHistoryClientIds: [second] });
+    assert.equal(await partner.submitNativeDelivery({ operationId: second, text: 'synthetic' }), null);
+    await eventually(async () => (await f.requests()).some(row => row.method === 'turn/steer' && (row.params as { clientUserMessageId?: string }).clientUserMessageId === second));
+    assert.equal(await partner.historyStore.inputSegment(second), undefined);
+    await control({ hold: true, hiddenHistoryClientIds: [second], historyFillerItems: 80, holdMethods: ['thread/items/list'] });
+    let observed = 0, ready!: () => void;
+    const both = new Promise<void>(resolve => { ready = resolve; });
+    Store.prototype.inputSegment = async function (id) {
+      const value = await original.call(this, id);
+      if (id === second && !value && ++observed === 4) ready();
+      return value;
+    };
+    const beforeLookup = (await f.requests()).length;
+    a = partner.lookupNativeDelivery(second); b = partner.lookupNativeDelivery(second);
+    await both;
+    await eventually(async () => globalReads((await f.requests()).slice(beforeLookup)).length > 0);
+    await new Promise(resolve => setTimeout(resolve, 75));
+    assert.equal(globalReads((await f.requests()).slice(beforeLookup)).length, 1);
+    await control({ hold: true, hiddenHistoryClientIds: [second], historyFillerItems: 80 });
+    assert.deepEqual(await Promise.all([a, b]), [null, null]);
+    assert.ok(globalReads((await f.requests()).slice(beforeLookup)).length <= 83);
+    assert.equal((await partner.historyStore.deliveryAttempt(second, partner.historySession()))?.state, 'unknown');
+    assert.equal((await f.requests()).filter(row => row.method === 'turn/steer').length, 1);
+  } finally {
+    Store.prototype.inputSegment = original; await control({ hold: true, hiddenHistoryClientIds: [second] });
+    await Promise.allSettled([...(a ? [a] : []), ...(b ? [b] : [])]); await partner.close(); await f.close();
+  }
+});
+
+test('a later lookup does not reuse a response captured before its invocation', async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true'; f.appServer.env.FAKE_DELAY_STEER_ITEM = 'true';
+  const path = f.appServer.env.FAKE_SERVER_CONTROL!, first = crypto.randomUUID(), second = crypto.randomUUID();
+  const control = async (value: object) => { await writeFile(`${path}.next`, JSON.stringify(value)); await rename(`${path}.next`, path); };
+  await control({ hold: true }); const partner = await f.createPartner();
+  let a: Promise<unknown> | undefined, b: Promise<unknown> | undefined;
+  try {
+    await partner.submitNativeDelivery({ operationId: first, text: 'synthetic' });
+    await eventually(async () => (await partner.historyStore.deliveryAttempt(first, partner.historySession()))?.state === 'accepted');
+    await control({ hold: true, hiddenHistoryClientIds: [second] });
+    assert.equal(await partner.submitNativeDelivery({ operationId: second, text: 'synthetic' }), null);
+    await eventually(async () => (await f.requests()).some(row => row.method === 'turn/steer' && (row.params as { clientUserMessageId?: string }).clientUserMessageId === second));
+    const before = (await f.requests()).length;
+    await control({ hold: true, hiddenHistoryClientIds: [second], holdGlobalResponses: true });
+    a = partner.lookupNativeDelivery(second);
+    await eventually(async () => (await f.requests()).slice(before).some(row => row.fixtureResponseReady === 'thread/items/list'));
+    await control({ hold: true, holdGlobalResponses: true });
+    b = partner.lookupNativeDelivery(second);
+    await eventually(async () => (await f.requests()).slice(before).filter(row => row.fixtureResponseReady === 'thread/items/list').length === 2);
+    await control({ hold: true });
+    const [, later] = await Promise.all([a, b]) as [unknown, { state: string } | null];
+    assert.equal(later?.state, 'submitted');
+    assert.equal((await f.requests()).filter(row => row.method === 'turn/steer').length, 1);
+  } finally {
+    await control({ hold: true }); await Promise.allSettled([...(a ? [a] : []), ...(b ? [b] : [])]);
+    await partner.close(); await f.close();
+  }
+});
+
+test('a locator observed during shared lookup is used without replay and each caller keeps its authorization', async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true'; f.appServer.env.FAKE_DELAY_STEER_ITEM = 'true';
+  const path = f.appServer.env.FAKE_SERVER_CONTROL!, first = crypto.randomUUID(), second = crypto.randomUUID();
+  const control = async (value: object) => { await writeFile(`${path}.next`, JSON.stringify(value)); await rename(`${path}.next`, path); };
+  await control({ hold: true }); const partner = await f.createPartner();
+  const original = Store.prototype.inputSegment;
+  let a: Promise<unknown> | undefined, b: Promise<unknown> | undefined, allowSecond = true;
+  try {
+    await partner.submitNativeDelivery({ operationId: first, text: 'synthetic' });
+    await eventually(async () => (await partner.historyStore.deliveryAttempt(first, partner.historySession()))?.state === 'accepted');
+    await control({ hold: true, hiddenHistoryClientIds: [second] });
+    assert.equal(await partner.submitNativeDelivery({ operationId: second, text: 'synthetic' }), null);
+    await eventually(async () => (await f.requests()).some(row => row.method === 'turn/steer' && (row.params as { clientUserMessageId?: string }).clientUserMessageId === second));
+    assert.equal(await partner.historyStore.inputSegment(second), undefined);
+    await control({ hold: true, hiddenHistoryClientIds: [second], historyFillerItems: 80, holdMethods: ['thread/items/list'] });
+    let observed = 0, ready!: () => void;
+    const both = new Promise<void>(resolve => { ready = resolve; });
+    Store.prototype.inputSegment = async function (id) {
+      const value = await original.call(this, id);
+      if (id === second && !value && ++observed === 4) ready();
+      return value;
+    };
+    const before = (await f.requests()).length;
+    a = partner.lookupNativeDelivery(second); b = partner.lookupNativeDelivery(second, async () => allowSecond);
+    const rejected = assert.rejects(b, /Unauthorized/);
+    await both;
+    await eventually(async () => (await f.requests()).slice(before).some(row => row.method === 'thread/items/list' && !(row.params as { turnId?: string }).turnId));
+    allowSecond = false;
+    const commandId = crypto.randomUUID();
+    // Keep the original global lookup held while the new scoped item can be
+    // independently verified by its real keyed read.
+    await control({ hold: true, historyFillerItems: 80, holdMethods: ['thread/items/list'], command: {
+      id: commandId, action: 'timeline', entries: [{ method: 'item/completed', item: {
+        type: 'userMessage', id: `user-${second}`, clientId: second, content: [{ type: 'text', text: 'synthetic' }],
+      } }],
+    } });
+    await eventually(async () => (await partner.historyStore.inputSegment(second))?.item_id === `user-${second}`);
+    await control({ hold: true, historyFillerItems: 80 });
+    const accepted = await a as { state: string } | null;
+    assert.equal(accepted?.state, 'submitted'); await rejected;
+    const calls = (await f.requests()).slice(before);
+    assert.equal(calls.filter(row => row.method === 'thread/items/list' && !(row.params as { turnId?: string }).turnId).length, 1);
+    assert.ok(calls.some(row => row.method === 'thread/items/read'));
+    assert.equal((await f.requests()).filter(row => row.method === 'turn/steer').length, 1);
+  } finally {
+    Store.prototype.inputSegment = original; await control({ hold: true });
+    await Promise.allSettled([...(a ? [a] : []), ...(b ? [b] : [])]); await partner.close(); await f.close();
+  }
+});
+
+test('an unrelated completion cannot invent a locator for an unobserved steer', async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true'; f.appServer.env.FAKE_DELAY_STEER_ITEM = 'true';
+  const path = f.appServer.env.FAKE_SERVER_CONTROL!, first = crypto.randomUUID(), second = crypto.randomUUID();
+  const control = async (value: object) => { await writeFile(`${path}.next`, JSON.stringify(value)); await rename(`${path}.next`, path); };
+  await control({ hold: true }); const partner = await f.createPartner();
+  try {
+    await partner.submitNativeDelivery({ operationId: first, text: 'synthetic' });
+    await eventually(async () => (await partner.historyStore.deliveryAttempt(first, partner.historySession()))?.state === 'accepted');
+    await control({ hold: true, hiddenHistoryClientIds: [second] });
+    assert.equal(await partner.submitNativeDelivery({ operationId: second, text: 'synthetic' }), null);
+    await eventually(async () => (await f.requests()).some(row => row.method === 'turn/steer' && (row.params as { clientUserMessageId?: string }).clientUserMessageId === second));
+    assert.equal(await partner.historyStore.inputSegment(second), undefined);
+    const before = (await f.requests()).length, commandId = crypto.randomUUID();
+    await control({ hold: true, hiddenHistoryClientIds: [second], historyFillerItems: 80, command: {
+      id: commandId, action: 'timeline', entries: [{ method: 'item/completed', item: {
+        type: 'agentMessage', id: 'synthetic-observation', text: 'synthetic', phase: 'final_answer',
+      } }],
+    } });
+    await eventually(async () => { try { return await readFile(join(f.directory, 'command-done'), 'utf8') === commandId; } catch { return false; } });
+    await partner.historyFence();
+    assert.equal(await partner.historyStore.inputSegment(second), undefined);
+    await new Promise(resolve => setTimeout(resolve, 75));
+    assert.equal((await f.requests()).slice(before).filter(row => row.method === 'thread/items/list' && !(row.params as { turnId?: string }).turnId).length, 0);
+    assert.equal((await partner.historyStore.deliveryAttempt(second, partner.historySession()))?.state, 'unknown');
+    await control({ hold: true });
+    assert.equal((await partner.lookupNativeDelivery(second))?.state, 'submitted');
+    assert.equal((await partner.historyStore.inputSegment(second))?.item_id, `user-${second}`);
+    assert.equal((await f.requests()).filter(row => row.method === 'turn/steer').length, 1);
+  } finally { await control({ hold: true }); await partner.close(); await f.close(); }
+});
+
+test('a previously invented operation-id locator can still be verified from native history', async () => {
+  const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true'; f.appServer.env.FAKE_DELAY_STEER_ITEM = 'true';
+  const path = f.appServer.env.FAKE_SERVER_CONTROL!, first = crypto.randomUUID(), second = crypto.randomUUID();
+  const control = async (value: object) => { await writeFile(`${path}.next`, JSON.stringify(value)); await rename(`${path}.next`, path); };
+  await control({ hold: true }); const partner = await f.createPartner();
+  try {
+    await partner.submitNativeDelivery({ operationId: first, text: 'synthetic' });
+    await eventually(async () => (await partner.historyStore.deliveryAttempt(first, partner.historySession()))?.state === 'accepted');
+    await control({ hold: true, hiddenHistoryClientIds: [second] });
+    assert.equal(await partner.submitNativeDelivery({ operationId: second, text: 'synthetic' }), null);
+    await eventually(async () => (await f.requests()).some(row => row.method === 'turn/steer' && (row.params as { clientUserMessageId?: string }).clientUserMessageId === second));
+    const turnId = (await partner.snapshot()).cancellable[0]!;
+    await partner.historyStore.markObserved(second, { turn_id: turnId, item_id: second, segment_index: 0, text_offset: 0, text_length: 0 });
+    await control({ hold: true });
+    const before = (await f.requests()).length;
+    assert.equal((await partner.lookupNativeDelivery(second))?.state, 'submitted');
+    assert.equal((await partner.historyStore.inputSegment(second))?.item_id, `user-${second}`);
+    const calls = (await f.requests()).slice(before);
+    assert.ok(calls.some(row => row.method === 'thread/items/read'));
+    assert.ok(calls.some(row => row.method === 'thread/items/list' && !(row.params as { turnId?: string }).turnId));
+    assert.equal((await f.requests()).filter(row => row.method === 'turn/steer').length, 1);
+  } finally { await control({ hold: true }); await partner.close(); await f.close(); }
+});
+
+test('an accepted receipt verifies its scoped native item without hydrating that turn', async () => {
+  const f = await fixture(), operationId = crypto.randomUUID();
+  let partner = await f.createPartner();
+  const path = f.appServer.env.FAKE_SERVER_CONTROL!;
+  const control = async (value: object) => { await writeFile(`${path}.next`, JSON.stringify(value)); await rename(`${path}.next`, path); };
+  try {
+    await partner.submitNativeDelivery({ operationId, text: 'synthetic' });
+    await eventually(async () => (await partner.lookupNativeDelivery(operationId))?.state === 'submitted');
+    await eventually(async () => !(await partner.snapshot()).typing);
+    const initial = await partner.lookupNativeDelivery(operationId);
+    assert.ok(initial?.turnId);
+    await partner.historyIdle();
+    await partner.close();
+    await control({ historyHideHydrationTurns: true });
+    partner = await f.createPartner();
+    await partner.historyIdle();
+    const before = (await f.requests()).length;
+    assert.equal((await partner.lookupNativeDelivery(operationId))?.turnId, initial.turnId);
+    const reads = (await f.requests()).slice(before);
+    assert.equal(reads.filter(row => row.method === 'thread/turns/list').length, 0);
+    assert.ok(reads.some(row => row.method === 'thread/items/read'));
+    let authorized = true;
+    await control({ historyHideHydrationTurns: true, holdMethods: ['thread/items/read'] });
+    const beforeHeld = (await f.requests()).length;
+    const delayed = partner.lookupNativeDelivery(operationId, async () => authorized);
+    const rejected = assert.rejects(delayed, /Unauthorized/);
+    await eventually(async () => (await f.requests()).slice(beforeHeld).some(row => row.method === 'thread/items/read'));
+    authorized = false;
+    await control({ historyHideHydrationTurns: true });
+    await rejected;
+    await control({ historyHideHydrationTurns: true, hiddenHistoryClientIds: [operationId] });
+    const missing = await partner.lookupNativeDelivery(operationId);
+    assert.equal(missing?.state, 'submitted'); assert.equal(missing?.turnId, null);
+    assert.equal((await partner.submitNativeDelivery({ operationId, text: 'synthetic' }))?.state, 'submitted');
+    assert.equal((await f.requests()).filter(row => row.method === 'turn/start').length, 1);
+  } finally { await control({ historyHideHydrationTurns: true }); await partner.close(); await f.close(); }
 });
 
 async function stageDeliveryFile(partner: Awaited<ReturnType<Awaited<ReturnType<typeof fixture>>['createPartner']>>, sessionId: string, operationId: string) {
@@ -423,7 +736,7 @@ test('authorization revoked at accepted commit rolls back without a result event
     await writeFile(path, JSON.stringify({ hold: true, hiddenHistoryClientIds: [input.operationId] }));
     await partner.submitNativeDelivery(input);
     await eventually(async () => await f.consumed(input.operationId));
-    await eventually(async () => (await f.requests()).some(r => r.method === 'thread/items/list'));
+    await eventually(async () => (await f.requests()).some(r => r.method === 'thread/items/list' || r.method === 'thread/items/read'));
     await partner.snapshot();
     await new Promise(resolve => setTimeout(resolve, 50));
     await writeFile(path, JSON.stringify({ hold: true }));
@@ -1007,17 +1320,6 @@ test('new human input held before compact start fails without entering a merged 
   } finally { await f.holdCompaction(false); await partner.close(); await f.close(); }
 });
 
-test('legacy history uses thread/read for a positive matching item', async () => {
-  const f = await fixture(); f.appServer.env.FAKE_HISTORY_MODE = 'legacy';
-  const partner = await f.createPartner();
-  const input = { operationId: crypto.randomUUID(), text: 'legacy source' };
-  try {
-    await partner.submitNativeDelivery(input);
-    await eventually(async () => (await partner.lookupNativeDelivery(input.operationId))?.state === 'submitted');
-    assert.ok((await f.requests()).some(r => r.method === 'thread/read'));
-  } finally { await partner.close(); await f.close(); }
-});
-
 test('definite native rejection remains failed after restart without automatic fallback', async () => {
   const f = await fixture(); f.appServer.env.FAKE_NO_ACTIVE_STEER_COUNT = '1';
   await f.holdProvider(true);
@@ -1085,17 +1387,21 @@ test('delivery lookup checks authorization again after reading identity', async 
 
 test('delivery lookup checks authorization after delayed history', async () => {
   const f = await fixture(); await f.holdProvider(true);
-  const partner = await f.createPartner();
+  let partner = await f.createPartner();
   const input = { operationId: crypto.randomUUID(), text: 'authorization after history' };
   const path = f.appServer.env.FAKE_SERVER_CONTROL!;
   const control = async (holdMethods: string[]) => {
-    await writeFile(`${path}.next`, JSON.stringify({ hold: true, holdMethods, hiddenHistoryClientIds: [input.operationId] }));
+    await writeFile(`${path}.next`, JSON.stringify({ hold: true, holdMethods, hiddenHistoryClientIds: [input.operationId], historyHydrationHideClientIds: [input.operationId] }));
     await rename(`${path}.next`, path);
   };
   try {
     await control([]);
     await partner.submitNativeDelivery(input);
     await eventually(() => f.consumed(input.operationId));
+    await partner.close();
+    const db = new DatabaseSync(partnerPaths(f.workspace).database);
+    try { db.prepare('DELETE FROM input_segments WHERE message_id=?').run(input.operationId); } finally { db.close(); }
+    partner = await f.createPartner();
     await control(['thread/items/list']);
     const count = (await f.requests()).filter(r => r.method === 'thread/items/list').length;
     let allowed = true;
@@ -1111,30 +1417,34 @@ for (const [history, method, fault] of [
   ['paginated error', 'thread/items/list', 'historyItemsError'],
   ['paginated incomplete page', 'thread/items/list', 'historyItemsEmptyPage'],
   ['paginated repeated cursor', 'thread/items/list', 'historyItemsRepeatedCursor'],
-  ['legacy wrong thread', 'thread/read', 'historyReadWrongThread'],
 ] as const) for (const revoked of [false, true]) test(`delivery lookup ${history} ${revoked ? 'rejects revoked authorization' : 'remains unknown while authorized'}`, async () => {
   const f = await fixture();
-  if (method === 'thread/read') f.appServer.env.FAKE_HISTORY_MODE = 'legacy';
   const input = { operationId: crypto.randomUUID(), text: 'history failure authorization' };
   const path = f.appServer.env.FAKE_SERVER_CONTROL!;
   const control = async (holdMethods: string[], failed = false) => {
-    await writeFile(`${path}.next`, JSON.stringify({ hold: true, holdMethods, hiddenHistoryClientIds: [input.operationId], ...(failed ? { [fault]: true } : {}) }));
+    await writeFile(`${path}.next`, JSON.stringify({ hold: true, holdMethods, hiddenHistoryClientIds: [input.operationId], historyHydrationHideClientIds: [input.operationId], ...(failed ? { [fault]: true } : {}) }));
     await rename(`${path}.next`, path);
   };
   await control([]);
-  const partner = await f.createPartner();
+  let partner = await f.createPartner();
   try {
     await partner.submitNativeDelivery(input);
     await eventually(() => f.consumed(input.operationId));
     assert.equal(await partner.lookupNativeDelivery(input.operationId), null);
+    await partner.close();
+    const db = new DatabaseSync(partnerPaths(f.workspace).database);
+    try { db.prepare('DELETE FROM input_segments WHERE message_id=?').run(input.operationId); } finally { db.close(); }
+    partner = await f.createPartner();
     await control([method]);
-    const count = (await f.requests()).filter(request => request.method === method).length;
+    const isLookupPage = (request: Record<string, unknown>) => request.method === method && (request.params as { limit?: number; sortDirection?: string }).limit === 1 && (request.params as { sortDirection?: string }).sortDirection === 'desc';
+    const count = (await f.requests()).filter(isLookupPage).length;
     let allowed = true;
     const pending = partner.lookupNativeDelivery(input.operationId, async () => allowed);
-    await eventually(async () => (await f.requests()).filter(request => request.method === method).length > count);
+    await eventually(async () => (await f.requests()).filter(isLookupPage).length > count);
     allowed = !revoked;
     const result = revoked ? assert.rejects(pending, /Unauthorized/) : assert.doesNotReject(async () => assert.equal(await pending, null));
     await control([], true);
     await result;
+    assert.equal((await f.requests()).filter(isLookupPage).length, count + (fault === 'historyItemsRepeatedCursor' && !revoked ? 2 : 1));
   } finally { await control([]); await partner.close(); await f.close(); }
 });

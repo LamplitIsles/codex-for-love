@@ -5,6 +5,7 @@ import { makeAdapter } from '@livestore/adapter-node';
 import { createCodexChatBackend } from '../runtime/chat.ts';
 import { chatSchema } from '../runtime/chat-events.ts';
 import { startChatSyncFeed } from '../runtime/chat-sync-feed.ts';
+import { transientProgress } from './chat-sync-progress-fixture.ts';
 import type { openChatSyncWriter } from '../runtime/chat-sync-writer.ts';
 import { fixture, eventually } from './fixture.ts';
 
@@ -28,15 +29,14 @@ test('late native reply-settled refreshes sync after a held projection race', { 
       listener(event);
     });
     const real = createCodexChatBackend(partner);
-    const history = await real.historySync({ kind: 'start', sessionId: partner.historySession() });
-    assert.equal(history.kind, 'start'); if (history.kind !== 'start') throw new Error();
+    const history = { historyId: await partner.historyStore.chatSyncGeneration(partner.historySession()) };
     let armed = false, failure: string | undefined, failed!: () => void;
     const rejected = new Promise<void>(resolve => { failed = resolve; });
     const backend = { ...real, async readSync(signal?: AbortSignal) {
       if (armed) { armed = false; entered(); await gate; failed(); throw new Error('Chat projection changed during read'); }
       return real.readSync(signal);
     } };
-    feed = await startChatSyncFeed(backend, { store } as Awaited<ReturnType<typeof openChatSyncWriter>>, partner.historySession(), history.historyId, reason => { failure = reason; });
+    feed = await startChatSyncFeed(backend, { store } as Awaited<ReturnType<typeof openChatSyncWriter>>, partner.historySession(), history.historyId, reason => { failure = reason; }, transientProgress(history.historyId));
     const native = await f.nativeState();
     const item = native.turns.find((turn: { id: string }) => turn.id === native.active).items.find((value: { id: string }) => value.id === native.streamingItem);
     await f.streamCommand({ action: 'advance', text: 'unfinished' });

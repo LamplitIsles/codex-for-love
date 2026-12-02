@@ -82,33 +82,12 @@ the native Codex app-server contract. The old custom image-generation
 transport, mail wrapper, QuickJS adapter, skill CLI wrapper and duplicate basic
 tool modules are not part of this runtime.
 
-## DSH compacted-log import boundary
+## Historical DSH compacted-log import
 
-`apps/partner/runtime/dsh-session-import.ts` is original CFL integration code,
-not a copied DSH runtime or a legacy reader. Its deliberately narrow parser is
-derived from the released physical v0 and logical v3 serialized envelopes,
-surface replacement metadata and compact checkpoint lifecycle documented by the read-only
-`lamplitisles/deepseek-harness` checkout at revision
-`5dda764ed3aa172535a7967b06ff95d9cbfe536a` (`packages/core/session`,
-`packages/compaction/compaction`, `packages/compaction/compaction-basic` and
-`packages/session/session-persistence-jsonl`). It admits only released physical
-version 0 and logical version 3, validates and discards the three known packed
-assistant chunk row types, folds the effective surface and correlates
-`source.kind=plugin`/`source.plugin=compact` with its committed
-start/summary/replacement/end lifecycle. No DSH source, session database,
-credentials, transcript reader or migration framework is vendored here. The
-adapter translates every visible user/assistant text record and every completed
-compact boundary directly into the pinned native rollout projections. It
-discards tool, reasoning, system and opaque records. Companion relationship
-history is imported into CFL state, and source-session-referenced images are
-verified, copied byte-for-byte into the workspace media library, and restored
-on their original visible user messages. The compact replacement history stays
-text-only, so these historical images are not active model inputs; no DSH
-runtime or ongoing reader remains.
-
-Released physical v0 assistant final-message `sourceEventSeqs` may cite earlier
-packed chunk provenance. The adapter validates ordering and then discards that
-provenance with the chunks; logical v3 keeps its separate final-message contract.
+CFL previously contained an original converter informed by the serialized
+session format and compaction lifecycle of `lamplitisles/deepseek-harness`
+revision `5dda764ed3aa172535a7967b06ff95d9cbfe536a`. That converter has been
+removed. Previously imported native history and historical media remain usable.
 
 ## External official runtime
 
@@ -117,8 +96,7 @@ WebSocket using `@jaminzhou/codex-app-server-client` pinned to immutable source 
 `f265d43fcf5d9611b81a8bb490ba37190bcd443e` of
 `lamplitisles/codex-app-server-client`. The SDK supplies typed protocol
 bindings, strict boundary validation and connection/RPC lifecycle management;
-CFL manages the Partner app-server process. The one-time DSH converter retains
-its separate SDK-managed stdio app-server invocation. The published CFL
+CFL manages the Partner app-server process. The published CFL
 package vendors that pinned SDK revision and supplies an explicit
 LamplitIsles standalone app-server binary, so end-user installation does not
 clone the SDK or select its bundled official CLI fallback.
@@ -811,3 +789,13 @@ Both archives identify that revision and their 50 compiled-contract hashes
 match. The retained App IMPORTS notice comes from that frontend archive; its
 Noto Sans SC notice is unchanged. App owns the shared history protocol and
 browser behavior; CFL owns its native history projection.
+
+## Local Web chat history (CFL #172, App PR #73)
+
+CFL uses the Apache-2.0 shared App at revision
+`4937b80630936f23ecd0a8f5d3de447e55723937`. The published frontend
+archive has SHA-256 `0f48f6050d0fd0c47b67b18dd9a3820650ee058b34297a33cfb8cd38f03520f2`.
+Its 50 compiled contract files match the separate contracts archive pinned in
+`lamplit-contracts.sha256`. CFL Web reads synced chat history from the local
+LiveStore replica and uses Chord for sending, stopping and delivery receipts.
+[App PR #73](https://code.sfang.space/LamplitIsles/lamplit-app/pulls/73)

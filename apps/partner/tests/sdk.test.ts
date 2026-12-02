@@ -10,6 +10,7 @@ import {
 } from '@jaminzhou/codex-app-server-client';
 import { fixture, eventually } from './fixture.ts';
 import { createCodexChatBackend } from '../runtime/chat.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 test('CFL always launches the direct app-server with one managed handshake', async () => {
   const f = await fixture();
@@ -171,7 +172,9 @@ test('connection loss stops the managed process without replaying an uncertain a
   const f = await fixture(); f.appServer.env.FAKE_DISCONNECT_METHOD = 'turn/start';
   const partner = await f.createPartner();
   try {
-    await partner.submit(randomUUID(), 'uncertain admission');
+    await partner.submit(randomUUID(), 'uncertain admission').catch(error => {
+      assert(error instanceof AppServerConnectionClosedError);
+    });
     await eventually(async () => (await readFile(f.appServer.env.FAKE_SERVER_LIFECYCLE!, 'utf8')).startsWith('exited:'), 2_000);
     assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
   } finally { await partner.close(); await f.close(); }
@@ -227,6 +230,7 @@ test('short SDK timeout leaves an unresolved native turn admission and close rem
 
 test('a successful voice tool artifact projects once with its durable same-origin URL and keeps final text separate', async () => {
   const f = await fixture(); await f.holdVoiceFinal(true); let partner = await f.createPartner();
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined = await nativeSyncReader(partner);
   try {
     const id = randomUUID(); await partner.submit(id, 'please send voice');
     await eventually(async () => (await partner.snapshot()).results?.some((result) => result.sourceIds.includes(id) && result.voices?.length === 1) === true);
@@ -236,13 +240,17 @@ test('a successful voice tool artifact projects once with its durable same-origi
     const voice = (await createCodexChatBackend(partner).read()).messages.find(message => message.voice?.id === 'a'.repeat(64));
     assert.ok(voice); assert.equal(voice.text, '');
     await f.holdVoiceFinal(false); await eventually(async () => (await partner.snapshot()).results?.find((entry) => entry.sourceIds.includes(id))?.answers.length === 1);
-    const mixed = (await createCodexChatBackend(partner).read()).messages;
-    assert.equal(mixed.find(message => message.voice?.id === 'a'.repeat(64))?.id, voice.id);
-    assert.ok(mixed.some(message => message.role === 'agent' && message.text));
+    await eventually(async () => reader!.rows().some(row => row.messageId === voice.id)
+      && reader!.rows().some(row => row.role === 'agent' && !!row.text));
+    assert.equal(reader.rows().filter(row => row.messageId === voice.id).length, 1);
+    await reader.close(); reader = undefined;
     await partner.close(); partner = await f.createPartner();
-    const restored = await partner.snapshot(); assert.deepEqual(restored.results!.find((entry) => entry.sourceIds.includes(id))!.voices, result.voices);
-    assert.equal((await createCodexChatBackend(partner).read()).messages.find(message => message.voice?.id === 'a'.repeat(64))?.id, voice.id);
-  } finally { await partner.close(); await f.close(); }
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => reader!.rows().some(row => row.messageId === voice.id));
+    const restored = reader.rows().filter(row => row.messageId === voice.id);
+    assert.equal(restored.length, 1);
+    assert.equal(JSON.parse(restored[0]!.renderJson).voice.id, 'a'.repeat(64));
+  } finally { await reader?.close(); await partner.close(); await f.close(); }
 });
 
 test('accepted native start reconciles a dropped response without submitting a second turn', async () => {
@@ -250,17 +258,22 @@ test('accepted native start reconciles a dropped response without submitting a s
   f.appServer.env!.FAKE_DROP_RESPONSE_METHOD = 'turn/start';
   f.appServer.requestTimeoutMs = 2_000;
   let partner = await f.createPartner();
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined = await nativeSyncReader(partner);
   try {
     const id = randomUUID();
     await partner.submit(id, 'the start response may be lost');
-    await eventually(async () => (await partner.snapshot()).results?.some((result) => result.sourceIds.includes(id) && result.answers.length > 0) === true);
+    await eventually(async () => reader!.rows().some(row => row.messageId === id)
+      && reader!.rows().some(row => row.role === 'agent' && !!row.text));
     assert.equal((await f.requests()).filter((request) => request.method === 'turn/start').length, 1);
+    await reader.close(); reader = undefined;
     await partner.close();
     partner = await f.createPartner();
-    const reopened = await partner.snapshot();
-    assert.equal(reopened.results?.some((result) => result.sourceIds.includes(id) && result.answers.length > 0), true);
+    reader = await nativeSyncReader(partner);
+    await eventually(async () => reader!.rows().some(row => row.messageId === id)
+      && reader!.rows().some(row => row.role === 'agent' && !!row.text));
     assert.equal((await f.requests()).filter((request) => request.method === 'turn/start').length, 1);
   } finally {
+    await reader?.close();
     await partner.close();
     await f.close();
   }
@@ -294,7 +307,7 @@ test('closing rejects an in-flight SDK RPC and a fresh Partner owns later events
   f.appServer.env!.FAKE_HOLD_METHOD = 'turn/start';
   const first = await f.createPartner();
   let staleNotifications = 0;
-  first.subscribe(() => { staleNotifications += 1; });
+  first.subscribeChat(() => { staleNotifications += 1; });
   const pending = first.submit(randomUUID(), 'close while turn admission waits');
   await eventually(async () => (await f.requests()).some((request) => request.method === 'turn/start' && (request.params as { clientUserMessageId?: string } | undefined)?.clientUserMessageId));
   const notificationsBeforeClose = staleNotifications;

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'smol-toml';
-import { formatBootstrapContext, selectTextRounds, ensureHookDeclaration, writeBootstrapFile } from '../runtime/context-bootstrap.ts';
+import { boundedSavedCompact, formatBootstrapContext, selectTextRounds, ensureHookDeclaration, writeBootstrapFile } from '../runtime/context-bootstrap.ts';
 
 const hook = fileURLToPath(new URL('../runtime/session-start-hook.mjs', import.meta.url));
 
@@ -42,6 +42,90 @@ test('bootstrap keeps the newest ten conversational text rounds without tool/rea
   assert.doesNotMatch(formatted, /secret tool output|secret reasoning output|private\/image/);
 });
 
+test('bootstrap stops reading older turns after the newest usable rounds fill the budget', () => {
+  let oldReads = 0;
+  const old = { id: 'old', status: 'completed', get items() { oldReads++; return []; } };
+  const round = (id: string, text: string) => ({ id, status: 'completed', items: [
+    { type: 'userMessage', content: [{ type: 'text', text }] },
+    { type: 'agentMessage', phase: 'final_answer', text },
+  ] });
+  const selected = selectTextRounds([old, round('over-budget', 'x'.repeat(200)), { id: 'incomplete', status: 'completed', items: [] }, round('newest', 'latest')], 20, 10);
+  assert.deepEqual(selected.map(value => value.turnId), ['newest']);
+  assert.equal(oldReads, 0);
+  assert.deepEqual(selectTextRounds([round('oversized', 'x'.repeat(200))], 1, 10), []);
+});
+
+test('an oversized latest round keeps Unicode-safe recent text from both sides within budget', () => {
+  const budget = 80;
+  const turn = { id: 'long', status: 'completed', items: [
+    { type: 'userMessage', content: [{ type: 'text', text: '旧'.repeat(600) + '用户尾🙂' }] },
+    { type: 'agentMessage', phase: 'final_answer', text: '答'.repeat(300) + '回复尾🙂' },
+  ] };
+  const [round] = selectTextRounds([turn], budget, 10);
+  assert.ok(round);
+  assert.ok(Buffer.byteLength(`User: ${round.user}\nPartner: ${round.partner}`) <= budget * 3);
+  assert.match(round.user, /用户尾🙂$/u); assert.match(round.partner, /回复尾🙂$/u);
+  assert.match(round.user, /truncated/i); assert.match(round.partner, /truncated/i);
+  assert.equal(round.user.isWellFormed() && round.partner.isWellFormed(), true);
+});
+
+test('a clipped whitespace tail keeps meaningful text and preserves partner trim semantics', () => {
+  const turn = { status: 'completed', items: [
+    { type: 'userMessage', content: [{ type: 'text', text: `human words${' '.repeat(20_000)}` }] },
+    { type: 'agentMessage', phase: 'final_answer', text: `actual answer${' '.repeat(20_000)}` },
+  ] };
+  const [round] = selectTextRounds([turn]);
+  assert.ok(round); assert.match(round.user, /human words/);
+  assert.equal(round.partner, 'actual answer');
+  assert.match(round.user, /truncated/i);
+  assert.ok(Buffer.byteLength(`User: ${round.user}\nPartner: ${round.partner}`) <= 12_000);
+});
+
+for (const spaces of [7000, 5980]) test(`combined oversize keeps a meaningful user tail before ${spaces} spaces`, () => {
+  const turn = { status: 'completed', items: [
+    { type: 'userMessage', content: [{ type: 'text', text: `recent human${' '.repeat(spaces)}` }] },
+    { type: 'agentMessage', phase: 'final_answer', text: 'p'.repeat(spaces === 7000 ? 7000 : 20_000) },
+  ] };
+  const [round] = selectTextRounds([turn]);
+  assert.ok(round); assert.match(round.user, /recent human/);
+  assert.match(round.user, /truncated/i); assert.match(round.partner, /p+$/);
+  assert.ok(Buffer.byteLength(`User: ${round.user}\nPartner: ${round.partner}`) <= 12_000);
+});
+
+test('fitting multi-item rounds preserve interior whitespace and original order', () => {
+  const turn = { status: 'completed', items: [
+    { type: 'userMessage', content: [{ type: 'text', text: 'first user  ' }, { type: 'text', text: '  second user' }] },
+    { type: 'agentMessage', phase: 'final_answer', text: '  first answer  ' },
+    { type: 'agentMessage', phase: 'final_answer', text: '  second answer  ' },
+  ] };
+  const [round] = selectTextRounds([turn]);
+  assert.ok(round);
+  assert.equal(round.user, 'first user  \n\n  second user');
+  assert.equal(round.partner, 'first answer  \n\n  second answer');
+  assert.doesNotMatch(round.user + round.partner, /truncated/i);
+});
+
+test('partner leading whitespace is trimmed only when it is at the round boundary', () => {
+  const user = { type: 'userMessage', content: [{ type: 'text', text: 'human' }] };
+  const latest = { type: 'agentMessage', phase: 'final_answer', text: `${' '.repeat(20_000)}actual answer` };
+  const [single] = selectTextRounds([{ status: 'completed', items: [user, latest] }]);
+  assert.ok(single); assert.equal(single.partner, 'actual answer'); assert.doesNotMatch(single.partner, /truncated/i);
+  const [multiple] = selectTextRounds([{ status: 'completed', items: [user, { type: 'agentMessage', phase: 'final_answer', text: 'earlier' }, latest] }]);
+  assert.ok(multiple); assert.match(multiple.partner, /truncated/i); assert.match(multiple.partner, /actual answer$/);
+});
+
+test('near-limit multi-round excerpts remain reusable without truncating fitting rounds', () => {
+  const turns = [0, 1].map(index => ({ id: `round-${index}`, status: 'completed', items: [
+    { type: 'userMessage', content: [{ type: 'text', text: `${index}u${'u'.repeat(2983)}` }] },
+    { type: 'agentMessage', phase: 'final_answer', text: `${index}a${'a'.repeat(2983)}` },
+  ] }));
+  const rounds = selectTextRounds(turns);
+  assert.equal(rounds.length, 2);
+  assert.ok(rounds.every(round => !/truncated/i.test(round.user + round.partner)));
+  const context = formatBootstrapContext(undefined), compact = formatBootstrapContext(undefined, rounds);
+  assert.equal(boundedSavedCompact(context, compact), true);
+});
+
 test('bootstrap writes only Companion MCP while preserving an operator-provided MCP and hook emits only for startup or compact', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lamplit-bootstrap-test-'));
   try {
@@ -59,13 +143,21 @@ test('bootstrap writes only Companion MCP while preserving an operator-provided 
     const minimal = await ensureHookDeclaration(minimalWorkspace, join(minimalWorkspace, '.lamplit', 'context-bootstrap.json'));
     const minimalConfig = parse(await readFile(minimal.configPath, 'utf8')) as { mcp_servers?: Record<string, unknown> };
     assert.deepEqual(Object.keys(minimalConfig.mcp_servers ?? {}), ['companion']);
-    await writeBootstrapFile(contextPath, { startupPending: true, context: '<context>startup</context>', compact: '<context>compact</context>' });
+    await writeBootstrapFile(contextPath, { startupPending: true, context: '<context>startup</context>', compact: '<context>compact</context>', threadId: 'session-1' });
     const startup = await runHook(hook, contextPath, JSON.stringify({ source: 'startup' }));
     assert.match(startup, /startup/);
     const secondStartup = await runHook(hook, contextPath, JSON.stringify({ source: 'startup' }));
     assert.equal(secondStartup, '');
-    const compact = await runHook(hook, contextPath, JSON.stringify({ source: 'compact' }));
+    const compact = await runHook(hook, contextPath, JSON.stringify({ source: 'compact', session_id: 'session-1' }));
     assert.match(compact, /compact/);
+    await writeBootstrapFile(contextPath, { startupPending: false, context: 'stale', compact: 'stale', threadId: 'session-1' }, () => false);
+    assert.equal(await runHook(hook, contextPath, JSON.stringify({ source: 'compact', session_id: 'session-1' })), compact);
+    for (const input of [{ source: 'compact', session_id: 'session-2' }, { source: 'compact' }]) {
+      const fallback = await runHook(hook, contextPath, JSON.stringify(input));
+      assert.match(fallback, /<context>startup<\/context>/);
+      assert.match(fallback, /AGENTS\.md Session Start/);
+      assert.doesNotMatch(fallback, /<context>compact<\/context>/);
+    }
     const ordinary = await runHook(hook, contextPath, JSON.stringify({ source: 'resume' }));
     assert.equal(ordinary, '');
   } finally {

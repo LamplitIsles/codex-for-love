@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../runtime/store.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { MAX_UPLOAD_BODY_BYTES, type ImageUpload } from '@lamplit/contracts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 const jpeg = Buffer.from([255, 216, 255, 217]).toString('base64');
 function upload(sessionId: string, operationId = crypto.randomUUID()): ImageUpload {
@@ -116,19 +117,21 @@ test('bounded authenticated HTTP staging is immutable, operation-owned and separ
 test('existing 32 MiB native generated originals are readable independently of 5 MiB intake; native membership authorizes history and album', async () => {
   const f = await fixture(); f.appServer.env.FAKE_GENERATED_IMAGE_BYTES = String(32 * 1024 * 1024);
   const partner = await f.createPartner();
+  const reader = await nativeSyncReader(partner);
   const app = createWebServer(partner, join(f.directory, 'assets'));
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
   try {
     await partner.submit(crypto.randomUUID(), 'generate image');
-    await eventually(async () => (await partner.snapshot()).results.some(r => r.images.length === 1));
-    const image = (await partner.snapshot()).results[0]!.images[0]!;
-    const response = await fetch(origin + `/api/chat/media/${image.id}/original`);
+    await eventually(async () => reader.rows().some(row => JSON.parse(row.renderJson).images?.length));
+    const imageId = JSON.parse(reader.rows().find(row => JSON.parse(row.renderJson).images?.length)!.renderJson).images[0].attachmentId as string;
+    const response = await fetch(origin + `/api/chat/media/${imageId}/original`);
     assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'private, max-age=2592000');
     assert.equal((await response.arrayBuffer()).byteLength, 32 * 1024 * 1024);
     const backend = createCodexChatBackend(partner);
-    const view = await backend.read(); assert.equal(view.messages.find(m => m.role === 'agent')?.images?.[0]?.attachmentId, image.id);
+    const view = await backend.read();
+    await partner.historyIdle();
     assert.equal((await backend.album({ sessionId: view.sessionId, cursor: null })).images[0]?.origin, 'agent');
-    assert.equal((await fetch(origin + `/api/chat/media/${image.id}/preview`)).status, 404);
-  } finally { await app.close(); await f.close(); }
+    assert.equal((await fetch(origin + `/api/chat/media/${imageId}/preview`)).status, 404);
+  } finally { await reader.close(); await app.close(); await f.close(); }
 });

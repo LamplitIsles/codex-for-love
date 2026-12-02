@@ -1,41 +1,56 @@
-import { capabilities, mediaUrl, albumImageThumbnailUrl, PAGE_SIZE, type ImageRef, type FileRef, type ChatMessage, type ChatView, type HistorySyncRecord, type HistorySyncResult } from '@lamplit/contracts';
+import { capabilities, mediaUrl, albumImageThumbnailUrl, PAGE_SIZE, type ImageRef, type FileRef, type ChatMessage, type ChatView, type HistorySyncResult } from '@lamplit/contracts';
 import { createChatHost, type ChatBackend, type ChatChange } from '@lamplit/contracts/server';
+import { readNativeTextRounds } from './context-bootstrap.ts';
 import { panelCursors } from './panel-cursor.ts';
 import type { Partner } from './partner.ts';
 import type { ConversationSearch } from './conversation-search.ts';
 import { WebSocketServer } from 'ws';
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { voiceMessageId } from './conversation-media.ts';
-import { historyCursor, readHistorySync, HistoryProjectionMismatch } from './history-sync.ts';
-import { type HistoryIndexInput, type HistoryIndexState } from './store.ts';
+import { HistoryProjectionMismatch, type NativeProjectionRow } from './history-projection-error.ts';
 
-type HistoryProjection = { record: Omit<HistorySyncRecord, 'orderKey'>; syncRecord: Omit<HistorySyncRecord, 'orderKey'>; stable: string };
-type HistoryManager = { session: string; ready: Promise<void>; state?: HistoryIndexState; listeners: Set<() => void>; repair(): Promise<void>; project(turnIds: readonly string[], messageIds?: ReadonlySet<string>): Promise<HistoryProjection[]> };
-const histories = new WeakMap<Partner['historyStore'], HistoryManager>();
-function stableJson(value: unknown): string {
-  const normalize = (v: unknown): unknown => Array.isArray(v) ? v.map(normalize)
-    : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([, item]) => item !== undefined).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, item]) => [key, normalize(item)])) : v;
-  return JSON.stringify(normalize(value));
-}
-
-export type SyncChatBackend = ChatBackend & { readSync(signal?: AbortSignal): Promise<ChatView>; historySyncForSync: ChatBackend['historySync']; subscribeSync: ChatBackend['subscribe'] };
+export type NativeSyncHistory = Pick<Partner, 'historyTurnPage' | 'historyItemPage' | 'historyItems' | 'historySourceInItems'> & {
+  project(turn: NonNullable<Awaited<ReturnType<Partner['historyTurnPage']>>['turn']>, items: Parameters<Partner['historyProjectionBatch']>[1], firstSourceId: string, includeNotice: boolean, signal?: AbortSignal): Promise<ChatMessage[]>;
+  sourceItem(firstSourceId: string): ReturnType<Partner['historyStore']['inputSegment']>;
+};
+export type SyncChatBackend = ChatBackend & { readSync(signal?: AbortSignal): Promise<ChatView>; subscribeSync: ChatBackend['subscribe']; nativeSync: NativeSyncHistory; activeSyncPages?(turnId: string, signal: AbortSignal): AsyncGenerator<ChatMessage[], boolean>; subscribeActiveImageRecovery?(listener: (turnId: string, pending: boolean, needsOrder: boolean) => void): () => void };
 export function createCodexChatBackend(partner: Partner, authorize: () => Promise<boolean> = async () => true, conversationSearch?: ConversationSearch, authorizeCommit?: () => boolean): SyncChatBackend {
   const cursors = panelCursors();
   const scope = Symbol('partner chat session');
   let changed: ((change: ChatChange) => void) | undefined;
   let current: ChatView | undefined;
-  let dirty = false, running = false, closed = false, syncSubscription = false;
+  let dirty = false, running = false, closed = false, subscriptionSync = false;
   let waitingReply: string | undefined;
   let waitingChanged = false;
+  let previewAnchor: { id: string; turnId: string | null; afterId: string | null } | undefined;
   const latest = new Map<string, { turnId: string; text: string; textState: 'streaming' | 'complete' }>();
-  async function page(selectedTurns?: readonly string[], selectedMessages?: ReadonlySet<string>) {
+  function rememberPreview(view: ChatView) {
+    const preview = view.streamingReply;
+    if (!preview) { previewAnchor = undefined; return; }
+    if (previewAnchor?.id === preview.id && previewAnchor.turnId === preview.turnId) return;
+    previewAnchor = { id: preview.id, turnId: preview.turnId, afterId: view.messages.at(-1)?.id ?? null };
+  }
+  async function page(selectedTurns?: readonly string[], selectedMessages?: ReadonlySet<string>, projectionRows?: readonly NativeProjectionRow[],
+    batch?: Awaited<ReturnType<Partner['historyProjectionBatch']>>, includeNotice = false, signal?: AbortSignal) {
     // Shared host refresh must read the current projection without waiting
     // for native history; known activity and durable receipts are independent.
     const snapshotStream = partner.streamingReply();
-    const snapshot = await partner.snapshot({}, false, selectedTurns);
-    const visible = new Map(await Promise.all(snapshot.messages.map(async m => [m.id, await partner.chatVisible(m.id)] as const)));
+    const snapshot = await partner.snapshot({}, false, selectedTurns, projectionRows, batch, signal, !selectedTurns);
+    const turnOrder = new Map(snapshot.results.map((result, index) => [result.turnId, index * 2]));
+    const visible = new Map(await Promise.all(snapshot.messages.map(async m => {
+      if (await partner.chatVisible(m.id)) return [m.id, true] as const;
+      // The mutable live view may show a same-session Post admission while
+      // native acceptance is unresolved. It is excluded from sync below.
+      if (!selectedTurns && m.post && await partner.historyStore.postAdmissionUnknown(m.id)) {
+        try { if ((await partner.historyStore.deliveryAttempt(m.id, snapshot.sessionId))?.state === 'unknown') return [m.id, true] as const; }
+        catch { /* A foreign-session identity is not visible here. */ }
+      }
+      return [m.id, false] as const;
+    })));
     if (selectedTurns && snapshot.messages.some(message => !visible.get(message.id))) throw new Error('Final history is awaiting delivery reconciliation');
-    const ordered: Array<{ order: number; position?: number; message: ChatMessage; fileIds?: string[]; stableText?: string; syncText?: string; stableImage?: ImageRef }> = [];
+    const ordered: Array<{ order: number; position?: number; message: ChatMessage; itemId?: string; fileIds?: string[]; syncText?: string; syncAllowed?: boolean; stableImage?: ImageRef }> = [];
     for (const m of snapshot.messages) {
       if (!visible.get(m.id)) continue;
       const images = (await Promise.all(m.inputImages.map(image => partner.sharedImageRef(image.id)))).filter((ref): ref is ImageRef => !!ref);
@@ -63,10 +78,14 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
             destination: keetDisplayLabel(m.post.source.conversationName, '未命名聊天') }
           : { ...m.post.source, platform: m.post.source.platform }
         : m.alarm ? { kind: 'reminder', reminderId: m.id.split(':')[1]!, occurrenceId: m.id } : undefined;
-      const owner = snapshot.results.find(result => result.sourceIds.includes(m.id));
+      const owner = snapshot.results.find(result => projectionRows ? result.turnId === m.turnId : result.sourceIds.includes(m.id));
       const slot = owner?.timeline.find(entry => entry.kind === 'user' && entry.sourceIds.includes(m.id));
       const position = slot ? slot.position + slot.sourceIds.indexOf(m.id) / (slot.sourceIds.length + 1) : undefined;
-      ordered.push({ order: owner ? owner.anchorSequence * 2 : m.sequence * 2, ...(owner ? { position: position ?? -1 } : {}), fileIds: m.inputFiles, ...(post ? { stableText: post.parts.map(part => part.text).join('\n'), ...(!m.keet && !m.matrix ? { syncText: syncPostText } : {}) } : {}), message: {
+      const itemId = selectedTurns ? (await partner.historyStore.inputSegment(m.id))?.item_id : undefined;
+      const sourceSegment = post || m.keet ? await partner.historyStore.inputSegment(m.id) : undefined;
+      const syncAllowed = (!post && !m.keet) || (!!m.turnId && sourceSegment?.turn_id === m.turnId
+        && (!post || (await partner.historyStore.postContext(m.id))?.ready === true));
+      ordered.push({ order: owner ? turnOrder.get(owner.turnId)! : snapshot.results.length * 2 + m.sequence * 2, ...(owner ? { position: position ?? -1 } : {}), ...(itemId ? { itemId } : {}), fileIds: m.inputFiles, syncAllowed, ...(post && !m.keet && !m.matrix ? { syncText: syncPostText } : {}), message: {
         id: m.id, role: 'user', text: m.keet ? `${m.keet.text}${m.keet.imageNote ?? ''}` : m.matrix ? m.matrix.body : post ? postText! : m.input,
         ...(images.length ? { images } : {}), createdAt: m.matrix?.timestamp ?? m.post?.timestamp ?? m.created,
         operationId: m.id, turnId: m.turnId, ...(source ? { source } : {}),
@@ -74,20 +93,20 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
     }
     for (const r of snapshot.results) {
         const createdAt = r.anchorCreated;
-        const order = r.anchorSequence * 2;
+        const order = turnOrder.get(r.turnId)!;
         for (const slot of r.timeline) {
           if (slot.kind === 'text' && slot.text !== undefined && (slot.text || slot.textState === 'streaming')) {
-            ordered.push({ order, position: slot.position, message: { id: slot.itemId, role: 'agent', text: slot.text, textState: slot.textState, createdAt, operationId: null, turnId: r.turnId } });
+            ordered.push({ order, position: slot.position, itemId: slot.itemId, message: { id: slot.itemId, role: 'agent', text: slot.text, textState: slot.textState, createdAt, operationId: null, turnId: r.turnId } });
           } else if (slot.kind === 'image' && (slot.imageId || slot.imageState === 'failed')) {
             const image = slot.imageId ? await partner.sharedImageRef(slot.imageId) : undefined;
             const imageState = slot.imageState === 'failed' ? 'failed' : image?.availability === 'available' ? 'ready' : 'unknown';
-            ordered.push({ order, position: slot.position, ...(image ? { stableImage: image } : {}), message: { id: `image:${createHash('sha256').update(JSON.stringify([r.turnId, slot.itemId])).digest('hex')}`, role: 'agent', text: '', imageState,
+            ordered.push({ order, position: slot.position, itemId: slot.itemId, ...(image ? { stableImage: image } : {}), message: { id: `image:${createHash('sha256').update(JSON.stringify([r.turnId, slot.itemId])).digest('hex')}`, role: 'agent', text: '', imageState,
               ...(imageState === 'ready' && image ? { images: [image] } : {}), createdAt, operationId: null, turnId: r.turnId } });
           } else if (slot.kind === 'ui' && Object.hasOwn(slot, 'ui')) {
             const message: ChatMessage & { ui: unknown } = { id: `ui:${createHash('sha256').update(JSON.stringify([r.turnId, slot.itemId])).digest('hex')}`, role: 'agent', text: '', ui: slot.ui, createdAt, operationId: null, turnId: r.turnId };
-            ordered.push({ order, position: slot.position, message });
+            ordered.push({ order, position: slot.position, itemId: slot.itemId, message });
           } else if (slot.kind === 'voice' && slot.voiceId) {
-            ordered.push({ order, position: slot.position, message: { id: voiceMessageId(r.id, slot.itemId, slot.voiceId), role: 'agent', text: '', voice: { id: slot.voiceId }, createdAt, operationId: null, turnId: r.turnId } });
+            ordered.push({ order, position: slot.position, itemId: slot.itemId, message: { id: voiceMessageId(r.id, slot.itemId, slot.voiceId), role: 'agent', text: '', voice: { id: slot.voiceId }, createdAt, operationId: null, turnId: r.turnId } });
           }
         }
         if (['failed', 'interrupted', 'cancelled'].includes(r.chatStatus)) ordered.push({ order, position: Number.POSITIVE_INFINITY, message: { id: `${r.id}:status`, role: 'notice', text: r.chatStatus === 'failed' ? '回复失败' : '已停止回复', createdAt, operationId: null, turnId: r.turnId } });
@@ -95,14 +114,14 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
     ordered.sort((a,b) => a.order - b.order || (a.position ?? 0) - (b.position ?? 0));
     const end = ordered.length;
     const start = selectedTurns ? 0 : Math.max(0, end - PAGE_SIZE);
-    const hasOlder = start > 0 || (snapshot.hasMore && snapshot.before !== null);
     // Check file bytes only for the messages actually returned on this page.
     // Do not retain results across reads: files can change or disappear.
     const messages: ChatMessage[] = [];
     const syncMessages: ChatMessage[] = [];
-    const projections: HistoryProjection[] = [];
-    for (const { message, fileIds, stableText, syncText, stableImage } of ordered.slice(start, end)) {
+    const batchIds = batch && new Set(batch.items.flatMap(item => typeof item.id === 'string' ? [item.id] : []));
+    for (const { message, itemId, fileIds, syncText, syncAllowed, stableImage } of ordered.slice(start, end)) {
       if (selectedMessages && !selectedMessages.has(message.id)) continue;
+      if (batchIds && (itemId ? !batchIds.has(itemId) : !includeNotice)) continue;
       // Bound concurrent buffers to one message's files (at most six).
       const files = (await Promise.all((fileIds ?? []).map(id => partner.sharedFileRef(id)))).filter((ref): ref is FileRef => !!ref);
       const full = files.length ? { ...message, files } : message;
@@ -113,89 +132,93 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       const historical = stableImage?.availability === 'missing' && full.imageState === 'unknown'
         ? { ...withoutImageState, images: [stableImage] } : full;
       const syncHistorical = syncText === undefined ? historical : { ...historical, text: syncText };
-      syncMessages.push(syncHistorical);
-      if (selectedTurns) {
-        const owner = snapshot.results.find(result => result.turnId === full.turnId);
-        const alarm = owner?.sourceIds.length === 1 ? /^alarm:([^:]+):(\d+)$/u.exec(owner.sourceIds[0]!) : undefined;
-        const triggeredAtMs = alarm ? Number(alarm[2]) : NaN;
-        const wake = full.role === 'agent' && alarm && Number.isSafeInteger(triggeredAtMs) ? { occurrenceId: alarm[0], reminderId: alarm[1]!, triggeredAtMs } : undefined;
-        const stableImageRef = stableImage && (({ availability: _availability, ...ref }) => ref)(stableImage);
-        const canonical = { ...full, text: stableText ?? full.text,
-          ...(full.imageState && full.imageState !== 'failed' ? { imageState: 'ready', images: stableImageRef ? [stableImageRef] : [] } : {}),
-          ...(full.images && !full.imageState ? { images: full.images.map(({ availability: _availability, ...ref }) => ref) } : {}),
-          ...(full.files ? { files: full.files.map(({ availability: _availability, ...ref }) => ref) } : {}) };
-        projections.push({ record: { message: historical, ...(wake ? { wake } : {}) }, syncRecord: { message: syncHistorical, ...(wake ? { wake } : {}) }, stable: stableJson([canonical, wake ?? null]) });
-      }
+      if (syncAllowed !== false) syncMessages.push(syncHistorical);
     }
-    let syncBefore: string | null = null;
-    const currentHistory = histories.get(partner.historyStore);
-    const state = currentHistory?.session === snapshot.sessionId ? currentHistory.state : undefined;
-    if (!selectedTurns && hasOlder && state) {
-      let number = state.head;
-      for (const message of messages) {
-        const position = await partner.historyStore.historyIndexPosition(snapshot.sessionId, message.id);
-        if (position) { number = position.ordinal - 1; break; }
-      }
-      if (number > 0) {
-        const [row] = await partner.historyStore.historyIndexEntries(snapshot.sessionId, number - 1, number, 1);
-        if (row) syncBefore = historyCursor(snapshot.sessionId, state.historyId, 'older', { n: number, hash: row.prefixHash });
-      }
-    }
-    return { snapshot, messages, syncMessages, before: syncBefore, snapshotStream, projections };
+    const syncBefore: string | null = null;
+    return { snapshot, messages, syncMessages, before: syncBefore, snapshotStream };
   }
-  const session = partner.historySession(), store = partner.historyStore;
-  const sameScope = () => partner.historyStore === store && partner.historySession() === session;
-  let history = histories.get(store);
-  if (history?.session !== partner.historySession()) history = undefined;
-  if (!history) {
-    const manager: HistoryManager = { session, ready: Promise.resolve(), listeners: new Set(), repair: async () => {}, project: async (turnIds, messageIds) => (await page(turnIds, messageIds)).projections };
-    const entries = (values: readonly HistoryProjection[]): HistoryIndexInput[] => values.map(value => ({ messageId: value.record.message.id, turnId: value.record.message.turnId, stable: value.stable }));
-    const rebuild = async () => {
-      await partner.historyFence();
-      if (!sameScope()) throw new Error('History session changed');
-      const all: HistoryIndexInput[] = [];
-      for (const turnId of partner.historyTurns()) all.push(...entries(await manager.project([turnId])));
-      if (!sameScope()) throw new Error('History session changed');
-      manager.state = await store.reconcileHistoryIndex(session, all);
-    };
-    manager.ready = rebuild();
-    manager.repair = () => {
-      manager.ready = manager.ready.catch(() => {}).then(async () => { await rebuild(); for (const listener of manager.listeners) listener(); });
-      return manager.ready;
-    };
-    partner.subscribeHistory(turnId => {
-      let repair = false;
-      manager.ready = manager.ready.catch(() => { repair = true; }).then(async () => {
-        if (repair || !manager.state) { await rebuild(); for (const listener of manager.listeners) listener(); return; }
-        await partner.historyFence();
-        if (!sameScope()) throw new Error('History session changed');
-        const next = entries(await manager.project([turnId]));
-        if (!sameScope()) throw new Error('History session changed');
-        if (!next.length) return;
-        if ((await Promise.all(next.map(item => store.historyIndexPosition(session, item.messageId)))).some(Boolean)) {
-          await rebuild();
-          for (const listener of manager.listeners) listener();
-          return;
+  const session = partner.historySession(), store = partner.historyStore, historySignal = partner.historySignal();
+  const sameScope = () => !historySignal.aborted && partner.historyStore === store && partner.historySession() === session;
+  partner.historyUseContextReader(async (budget, limit) => {
+    if (!sameScope() || partner.historyTerminalPending()) return;
+    const version = partner.historyEventVersion();
+    const generation = await store.chatSyncGeneration(session);
+    const before = await partner.historyContextFrontier();
+    const rounds = await readNativeTextRounds(partner, budget, limit, historySignal);
+    const after = await partner.historyContextFrontier();
+    if (!sameScope() || partner.historyTerminalPending() || partner.historyEventVersion() !== version || !isDeepStrictEqual(before, after)
+      || await store.chatSyncGeneration(session) !== generation || !sameScope()) return;
+    return { rounds, native: { historyId: generation, ...after, budget, roundLimit: limit } };
+  });
+  // Native paginated history contains ItemCompleted records only. Walk the
+  // active turn in small pages without treating its streaming overlay as a
+  // completed item or changing the finalized history checkpoint.
+  async function* activeSyncPages(turnId: string, signal: AbortSignal): AsyncGenerator<ChatMessage[], boolean> {
+    const current = () => sameScope() && partner.historyActiveTurn() === turnId && !signal.aborted;
+    if (!current()) return false;
+    const latest = await partner.historyTurnPage(undefined, 'desc', 'notLoaded', signal);
+    if (!current() || latest.turn?.id !== turnId || latest.turn.status !== 'inProgress') return false;
+    const turn = latest.turn;
+    let firstSource: string | undefined, cursor: string | undefined;
+    do {
+      const native = await partner.historyItemPage(turnId, cursor, 'asc', signal);
+      if (!current()) return false;
+      for (const item of native.items) {
+        if (item.type !== 'userMessage') continue;
+        try { firstSource = await partner.historySourceInItems(turn, [item]); }
+        catch (error) {
+          if (error instanceof HistoryProjectionMismatch || (error instanceof Error && error.message === 'Final history is awaiting delivery reconciliation')) return false;
+          throw error;
         }
-        manager.state = await store.appendHistoryIndex(session, manager.state!, next);
-        for (const listener of manager.listeners) listener();
-      });
-      void manager.ready.catch(() => {});
-    });
-    void manager.ready.then(() => { for (const listener of manager.listeners) listener(); }, () => {});
-    histories.set(store, manager); history = manager;
+        if (firstSource) break;
+      }
+      if (firstSource) break;
+      cursor = native.nextCursor ?? undefined;
+    } while (cursor && current());
+    if (!firstSource || !current()) return false;
+    cursor = undefined;
+    do {
+      const native = await partner.historyItemPage(turnId, cursor, 'desc', signal);
+      if (!current()) return false;
+      const streamingId = partner.streamingReply()?.id;
+      const items = [...native.items].reverse().filter(item => item.id !== streamingId &&
+        (item.type === 'userMessage' || item.type === 'agentMessage' || item.status === 'completed' || item.status === 'failed'));
+      if (items.length) {
+        let projected: ChatMessage[];
+        try {
+          const batch = await partner.historyProjectionBatch(turn, items, firstSource, undefined, false);
+          projected = (await page([turnId], undefined, batch.rows, batch, false, signal)).syncMessages;
+        } catch (error) {
+          if (error instanceof HistoryProjectionMismatch || (error instanceof Error && error.message === 'Final history is awaiting delivery reconciliation')) return false;
+          throw error;
+        }
+        if (!current()) return false;
+        const messages = projected.filter(message => message.textState !== 'streaming');
+        if (messages.length) yield messages;
+      }
+      cursor = native.nextCursor ?? undefined;
+    } while (cursor && current());
+    return current();
   }
-  const historyManager = history;
   async function consistentPage<T>(project: (p: Awaited<ReturnType<typeof page>>, streamingReply: ReturnType<Partner['streamingReply']>) => T): Promise<T> {
-    let p = await page();
+    const readPage = async () => {
+      for (let attempt = 0; ; attempt++) {
+        try { return await page(undefined, undefined, undefined, undefined, false, undefined); }
+        catch (error) {
+          if (attempt >= 2 || !(error instanceof Error) || error.message !== 'Chat projection changed during read') throw error;
+        }
+      }
+    };
+    let p = await readPage();
     let streamingReply = partner.streamingReply();
     const streamChanged = () => p.snapshotStream?.id !== streamingReply?.id
-      || p.snapshotStream?.turnId !== streamingReply?.turnId;
+      || p.snapshotStream?.turnId !== streamingReply?.turnId
+      || (p.snapshot.cancellable[0] ?? null) !== partner.historyActiveTurn();
     const staleStream = () => p.messages.some(message => message.textState === 'streaming'
       && (!streamingReply || streamingReply.id !== message.id || streamingReply.turnId !== message.turnId));
     // Retry only when the stream's identity changes, not when its text grows.
     for (let attempt = 0; attempt < 2 && (streamChanged() || staleStream()); attempt++) {
-      p = await page();
+      p = await readPage();
       streamingReply = partner.streamingReply();
     }
     if (streamChanged() || staleStream()) throw new Error('Chat projection changed during read');
@@ -238,8 +261,9 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
         while (dirty && !closed) {
           dirty = false;
           waitingChanged = false;
-          const next = overlay(await readView());
+          const next = overlay(await readView(subscriptionSync));
           if (closed) return;
+          rememberPreview(next);
           current = next;
           if (waitingReply && next.messages.some(message => message.id === waitingReply)) waitingReply = undefined;
           changed?.({ type: 'update', scope, window: { messages: next.messages, before: next.before }, state: {
@@ -256,7 +280,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
         waitingChanged = false;
         // A later update for the same source must be able to retry its position.
         waitingReply = undefined;
-        if (!closed && !(syncSubscription && error instanceof Error && error.message === 'Chat projection changed during read')) changed?.({ type: 'error', error });
+        if (!closed && (!subscriptionSync || !(error instanceof Error && error.message === 'Chat projection changed during read'))) changed?.({ type: 'error', error });
       } finally { running = false; if (dirty && !closed) refresh(); }
     })();
   }
@@ -264,6 +288,24 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
     if (textState === 'streaming' && !text.trim()) return;
     latest.set(id, { turnId, text, textState });
     const message = current?.messages.find(value => value.id === id && value.turnId === turnId && !Object.hasOwn(value, 'ui'));
+    const preview = current?.streamingReply;
+    if (!message && current && textState === 'complete' && preview?.id === id && preview.turnId === turnId
+      && previewAnchor?.id === id && previewAnchor.turnId === turnId
+      && (previewAnchor.afterId === null || current.messages.some(value => value.id === previewAnchor!.afterId))) {
+      // The client may have seen the stream before its row reached the
+      // snapshot. Deliver the same source's final body while it catches up.
+      const next: ChatMessage = { id, turnId, role: 'agent', text, textState, createdAt: preview.createdAt, operationId: null };
+      const completion = partner.replyCompletion();
+      const completedTurn = completion?.itemId === id && completion.turnId === turnId && current.activeTurnId === turnId ? turnId : undefined;
+      const afterId = previewAnchor.afterId;
+      const position = afterId === null ? 0 : current.messages.findIndex(value => value.id === afterId) + 1;
+      current = { ...current, messages: current.messages.toSpliced(position, 0, next), streamingReply: undefined,
+        ...(completedTurn ? { replyCompletedTurnId: completedTurn } : {}) };
+      previewAnchor = undefined;
+      changed?.({ type: 'update', scope, messages: [{ type: 'upsert', message: next, afterId }],
+        state: { streamingReply: null, ...(completedTurn ? { replyCompletedTurnId: completedTurn } : {}) } });
+      return;
+    }
     if (!current || !message) {
       if (waitingReply !== id) { waitingReply = id; refresh(); }
       else if (running) waitingChanged = true;
@@ -287,33 +329,12 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       work.then(value => { signal.removeEventListener('abort', abort); resolve(value); }, error => { signal.removeEventListener('abort', abort); reject(error); });
     });
   }
-  async function historySync(input: Parameters<ChatBackend['historySync']>[0], forSync: boolean): Promise<HistorySyncResult> {
-      if (input.sessionId !== session || !sameScope()) throw new Error('Wrong session');
-      await historyManager.ready;
-      if (!sameScope()) throw new Error('History session changed');
-      const source = {
-        state: session => store.historyIndexState(session),
-        entries: (session, after, through, limit, descending) => store.historyIndexEntries(session, after, through, limit, descending),
-        async project(rows) {
-          const turns = [...new Set(rows.flatMap(row => row.turnId ? [row.turnId] : []))];
-          const projected = await historyManager.project(turns, new Set(rows.map(row => row.messageId)));
-          const byId = new Map(projected.map(value => [value.record.message.id, value]));
-          return rows.map(row => { const value = byId.get(row.messageId); if (!value) throw new HistoryProjectionMismatch('Indexed history message is unavailable'); return forSync ? { record: value.syncRecord, stable: value.stable } : value; });
-        },
-      } satisfies import('./history-sync.ts').HistorySyncSource;
-      let result: HistorySyncResult;
-      try { result = await readHistorySync(source, input); }
-      catch (error) {
-        if (!(error instanceof HistoryProjectionMismatch)) throw error;
-        if (!sameScope()) throw new Error('History session changed');
-        await historyManager.repair();
-        result = input.kind === 'start' ? await readHistorySync(source, input) : { kind: 'resyncRequired', sessionId: input.sessionId };
-      }
-      if (!sameScope()) throw new Error('History session changed');
-      return result;
+  async function historySync(input: Parameters<ChatBackend['historySync']>[0]): Promise<HistorySyncResult> {
+    if (input.sessionId !== session || !sameScope()) throw new Error('Wrong session');
+    throw new UnsupportedHistorySyncError();
   }
   function subscribe(listener: Parameters<ChatBackend['subscribe']>[0], sync: boolean) {
-    changed = listener; syncSubscription = sync;
+    changed = listener; subscriptionSync = sync;
     const off = partner.subscribeChat(observation => {
       if (closed) return;
       if (observation.type === 'delivery') { changed?.({ type: 'deliveryResult', scope, receipt: observation.receipt }); return; }
@@ -321,10 +342,22 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       else if (observation.type === 'completed') replyUpdate(observation.id, observation.turnId, observation.text, 'complete');
       else if (observation.type === 'change' || (sync && observation.type === 'reply-settled')) refresh();
     });
-    historyManager.listeners.add(refresh);
-    return { scope, close() { closed = true; changed = undefined; off(); historyManager.listeners.delete(refresh); } };
+    return { scope, close() { closed = true; changed = undefined; off(); } };
   }
   return {
+    nativeSync: {
+      historyTurnPage: (...args) => partner.historyTurnPage(...args),
+      historyItemPage: (...args) => partner.historyItemPage(...args),
+      historyItems: (...args) => partner.historyItems(...args),
+      historySourceInItems: (...args) => partner.historySourceInItems(...args),
+      sourceItem: id => partner.historyStore.inputSegment(id),
+      async project(turn, items, firstSourceId, includeNotice, signal) {
+        const batch = await partner.historyProjectionBatch(turn, items, firstSourceId, undefined, false);
+        return (await page([turn.id], undefined, batch.rows, batch, includeNotice, signal)).syncMessages;
+      },
+    },
+    activeSyncPages,
+    subscribeActiveImageRecovery: (listener: (turnId: string, pending: boolean, needsOrder: boolean) => void) => partner.subscribeActiveImageRecovery(listener),
     async search({ query }) {
       if (!conversationSearch) throw new Error('Search unavailable');
       const result = await conversationSearch.search(query);
@@ -341,6 +374,7 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       if (signal?.aborted || closed) throw new Error('Chat read cancelled');
       const view = overlay(await abortable(readView(), signal));
       if (signal?.aborted || closed) throw new Error('Chat read cancelled');
+      rememberPreview(view);
       current = view;
       if (dirty) queueMicrotask(refresh);
       return view;
@@ -349,12 +383,12 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
       if (signal?.aborted || closed) throw new Error('Chat read cancelled');
       const view = overlay(await abortable(readView(true), signal));
       if (signal?.aborted || closed) throw new Error('Chat read cancelled');
+      rememberPreview(view);
       current = view;
       if (dirty) queueMicrotask(refresh);
       return view;
     },
-    historySync: input => historySync(input, false),
-    historySyncForSync: input => historySync(input, true),
+    historySync,
     compact: input => partner.compact({ ...input, authorize }),
     async submit(input) {
       const receipt = await partner.submitNativeDelivery(input, authorize, authorizeCommit);
@@ -398,6 +432,10 @@ export function createCodexChatBackend(partner: Partner, authorize: () => Promis
   };
 }
 
+class UnsupportedHistorySyncError extends Error {
+  constructor() { super('Unsupported operation: historySync'); }
+}
+
 function keetDisplayLabel(value: string | undefined, fallback: string): string {
   return value?.replace(/[\r\n\u2028\u2029]/g, ' ').trim() || fallback;
 }
@@ -407,14 +445,30 @@ export function createChatSocket(partner: Partner, authorize: (request: import('
   sockets.on('connection', (ws, request) => {
     let channel: Awaited<ReturnType<typeof createChatHost>>['connect'] extends (...args: never[]) => infer R ? R : never;
     let closed = false;
+    const requestScope = new AsyncLocalStorage<{ unsupported: boolean }>();
+    const wire = {
+      get bufferedAmount() { return ws.bufferedAmount; },
+      send(raw: string) {
+        if (!requestScope.getStore()?.unsupported) { ws.send(raw); return; }
+        const frame = JSON.parse(raw) as { type?: string; id?: string; error?: string };
+        if (frame.type === 'error') ws.send(JSON.stringify({ ...frame, error: 'Unsupported operation: historySync' }));
+        else ws.send(raw);
+      },
+      close(code?: number, reason?: string) { ws.close(code, reason); },
+    };
     const initialRead = new AbortController();
-    const host = createChatHost(createCodexChatBackend(partner, async () => await authorize(request) && !closed && ws.readyState === ws.OPEN, conversationSearch, () => !closed && ws.readyState === ws.OPEN && (authorizeCommit?.(request) ?? true)), undefined, { signal: initialRead.signal });
+    const host = createChatHost(createCodexChatBackend(partner, async () => await authorize(request) && !closed && ws.readyState === ws.OPEN, conversationSearch, () => !closed && ws.readyState === ws.OPEN && (authorizeCommit?.(request) ?? true)), error => {
+      const context = requestScope.getStore();
+      if (error instanceof UnsupportedHistorySyncError && context) context.unsupported = true;
+      else console.error(error);
+    }, { signal: initialRead.signal });
     void host.then(h => { if (closed) h.close(); else hosts.add(h); }).catch(() => ws.close(1011, 'Chat unavailable'));
     ws.on('close', () => { closed = true; initialRead.abort(); channel?.close(); void host.then(h => { h.close(); hosts.delete(h); }).catch(() => undefined); });
     // Register immediately; a browser may send subscription calls before host hydration completes.
     ws.on('message', (data, binary) => {
       if (binary) { ws.close(1003, 'Text frames required'); return; }
-      void (async () => { const h = await host; if (closed) return; channel ??= h.connect(ws, () => authorize(request)); await channel.receive(data.toString()); })().catch(() => ws.close(1011, 'Chat unavailable'));
+      const raw = data.toString();
+      void requestScope.run({ unsupported: false }, async () => { const h = await host; if (closed) return; channel ??= h.connect(wire, () => authorize(request)); await channel.receive(raw); }).catch(() => ws.close(1011, 'Chat unavailable'));
     });
   });
   return { sockets, close: async () => { for (const socket of sockets.clients) socket.close(1001, 'Server closing'); for (const host of hosts) host.close(); hosts.clear(); sockets.close(); } };

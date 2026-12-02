@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import sharp from 'sharp';
@@ -12,7 +11,7 @@ const CACHE_ENTRIES = 64;
 const formats = new Set(['jpeg', 'png', 'webp', 'gif']);
 
 /** Read at most the stated bound even if the file grows while being read. */
-export type ThumbnailSource = { path: string; noFollow: boolean; stickerVersion?: string };
+export type ThumbnailSource = { path: string; noFollow: boolean };
 
 function identity(stat: import('node:fs').BigIntStats): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
@@ -25,7 +24,7 @@ export async function thumbnailIdentity(source: ThumbnailSource): Promise<string
     try {
       const stat = await file.stat({ bigint: true });
       if (!stat.isFile() || stat.size <= 0n || stat.size > BigInt(THUMBNAIL_SOURCE_LIMIT)) return undefined;
-      return JSON.stringify([source.path, source.noFollow, source.stickerVersion ?? null, identity(stat)]);
+      return JSON.stringify([source.path, source.noFollow, identity(stat)]);
     } finally { await file.close(); }
   } catch { return undefined; }
 }
@@ -36,7 +35,7 @@ export async function readThumbnailSource(source: ThumbnailSource, expected: str
     const file = await open(source.path, constants.O_RDONLY | constants.O_NONBLOCK | (source.noFollow ? constants.O_NOFOLLOW : 0));
     try {
       const stat = await file.stat({ bigint: true });
-      if (!stat.isFile() || stat.size <= 0n || stat.size > BigInt(THUMBNAIL_SOURCE_LIMIT) || JSON.stringify([source.path, source.noFollow, source.stickerVersion ?? null, identity(stat)]) !== expected) return undefined;
+      if (!stat.isFile() || stat.size <= 0n || stat.size > BigInt(THUMBNAIL_SOURCE_LIMIT) || JSON.stringify([source.path, source.noFollow, identity(stat)]) !== expected) return undefined;
       const size = Number(stat.size);
       const bytes = Buffer.allocUnsafe(size + 1);
       let offset = 0;
@@ -46,14 +45,10 @@ export async function readThumbnailSource(source: ThumbnailSource, expected: str
         offset += bytesRead;
       }
       if (offset !== size || identity(await file.stat({ bigint: true })) !== identity(stat)) return undefined;
-      const result = bytes.subarray(0, offset);
-      if (source.stickerVersion && thumbnailDigest(result) !== source.stickerVersion) return undefined;
-      return result;
+      return bytes.subarray(0, offset);
     } finally { await file.close(); }
   } catch { return undefined; }
 }
-
-export function thumbnailDigest(bytes: Buffer): string { return createHash('sha256').update(bytes).digest('hex'); }
 
 /** Per-server, disposable LRU and in-flight deduplication. Source access is always checked by the caller. */
 export function createImageThumbnails() {

@@ -10,6 +10,7 @@ import { openChat } from '@lamplit/contracts/client';
 import type { ChatView } from '@lamplit/contracts';
 import { fixture, eventually } from './fixture.ts';
 import { createWebServer } from './web-server.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 async function harness(summary = false, failAdmission = false, stream = false) {
   const f = await fixture();
@@ -30,6 +31,7 @@ async function harness(summary = false, failAdmission = false, stream = false) {
   };
   await control([]);
   const partner = await f.createPartner();
+  const reader = await nativeSyncReader(partner);
   const app = createWebServer(partner, join(f.directory, 'assets'));
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const port = (app.server.address() as { port: number }).port;
@@ -42,10 +44,10 @@ async function harness(summary = false, failAdmission = false, stream = false) {
     return openChat(socket, value => { view = value; }, () => {});
   };
   let client = await connect();
-  return { f, partner, control, get client() { return client; }, get view() { return view; }, get socket() { return socket; },
+  return { f, partner, reader, control, get client() { return client; }, get view() { return view; }, get socket() { return socket; },
     dropReplies() { dropIncoming = true; },
     async reconnect() { client.close(); dropIncoming = false; client = await connect(); },
-    async close() { await control([], false); client.close(); await app.close(); await f.close(); } };
+    async close() { await control([], false); client.close(); await reader.close(); await app.close(); await f.close(); } };
 }
 
 async function promptly<T>(task: Promise<T>): Promise<T> {
@@ -70,10 +72,10 @@ test('native typing reaches WS while history is held, and completed reply arrive
     await eventually(async () => await h.f.consumed(input.operationId));
     assert.equal((await h.client.lookup(input.operationId))?.state, 'submitted');
     await h.control([], false);
-    await eventually(async () => h.view?.activeTurnId === null && h.view.messages.some(m => m.role === 'agent'));
-    assert.equal(h.view!.messages.filter(m => m.role === 'agent').length, 1);
+    await eventually(async () => h.view?.activeTurnId === null && h.reader.rows().some(row => row.role === 'agent' && !!row.text));
+    assert.equal(new Set(h.reader.rows().filter(row => row.role === 'agent').map(row => row.messageId)).size, 1);
     await h.reconnect();
-    assert.equal(h.view!.messages.filter(m => m.role === 'agent').length, 1);
+    assert.equal(new Set(h.reader.rows().filter(row => row.role === 'agent').map(row => row.messageId)).size, 1);
   } finally { await h.close(); }
 });
 
@@ -85,7 +87,7 @@ test('shared Node connection receives native updates and restores the receipt on
     await h.client.submit(input).catch(() => {});
     await eventually(async () => !!h.view?.activeTurnId);
     await h.f.holdProvider(false);
-    await eventually(async () => !!h.view?.messages.some(m => m.role === 'agent'));
+    await eventually(async () => h.reader.rows().some(row => row.role === 'agent' && !!row.text));
     await h.reconnect();
     assert.equal((await h.client.lookup(input.operationId))?.state, 'submitted');
     assert.equal((await h.f.requests()).filter(r => r.method === 'turn/start').length, 1);

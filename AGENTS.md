@@ -27,7 +27,7 @@ host integration regression only for a concrete host contract change or demonstr
 defect; existing backend fixtures remain valid. Keep task evidence in ignored
 scratch and UI guides and browser matrices in App.
 
-Official Codex app-server owns execution, model history, queue, authentication and compaction. Keep one execution owner; remove obsolete naco/DSH paths. Docker, generic migration and deployment cutover are outside this implementation; the explicitly authorized one-time converter for a user-supplied, already-compacted DSH log is the narrow exception documented by its task spec.
+Official Codex app-server owns execution, model history, queue, authentication and compaction. Keep one execution owner; remove obsolete naco/DSH paths. Docker, generic migration and deployment cutover are outside this implementation.
 
 ### Human message delivery model
 
@@ -77,7 +77,7 @@ install or deploy Shio.
 - Reuse relevant, attributable evidence. Do not repeat full suites, heavyweight builds, package smoke tests, or unchanged upstream tests after a passing run unless changed behavior, a failure, a concrete unresolved concern, an applicable release gate, or an explicit user request warrants it. For pin-only or documentation changes, use focused verification. Report interrupted or unrun checks accurately; a partial suite is not a full pass.
 - Run the Partner with `pnpm --filter @lamplitisles/partner start -- <config.toml>` and an existing device-auth login. The installed launcher uses the release pin regardless of checkout-only executable configuration.
 - Use a fresh test-owned workspace and the fake app-server for automated tests. Do not use the real Codex home, credentials or external message side effects in tests.
-- The official app-server is the execution owner. Do not reintroduce naco, Bridge model transport, custom imagegen/mail/skill wrappers, Docker, generic migration or cutover code. The narrow one-time DSH compacted-log converter is an explicit current feature, not a generic migration framework.
+- The official app-server is the execution owner. Do not reintroduce naco, Bridge model transport, custom imagegen/mail/skill wrappers, Docker, generic migration or cutover code.
 - Keep `.scratch/`, `.lamplit/`, build output and runtime state out of Git. Preserve unrelated edits and update `docs/IMPORTS.md` when imported source attribution changes.
 
 ## Post integration

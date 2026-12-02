@@ -8,6 +8,7 @@ import { completeAlarmOccurrence, createAlarm, deleteAlarm, editAlarm, listAlarm
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import type { Partner } from '../runtime/partner.ts';
 import { fixture } from './fixture.ts';
+import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
 type NativeTurn = { id: string; status: string; items: Array<{ type: string; clientId?: string; content?: Array<{ type: string; text?: string }> }> };
 
@@ -199,6 +200,7 @@ test('a gap-adjusted occurrence survives restart and advances its original weekl
 
 test('one-shot alarm within grace is admitted into the one Codex thread with self provenance', async () => {
   const f = await fixture();
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   let clock = Date.parse('2026-09-30T00:00:00Z');
   try {
     const path = partnerPaths(f.workspace).alarms;
@@ -209,31 +211,35 @@ test('one-shot alarm within grace is admitted into the one Codex thread with sel
     const partner = await stage('startup: Partner native connection', () => f.createPartner({ now: () => clock }));
     await waitForNativeTurn(f.directory, id);
     const turnId = await assertNativeTurn(f, id, 'Bring tea to the picnic');
-    await waitForHistory(partner, turnId);
     await partner.checkAlarms();
-    const snapshot = await partner.snapshot();
-    const reminder = snapshot.messages.find(message => message.id === id);
-    assert.equal(reminder?.alarm, true);
-    assert.equal(reminder?.input, 'Bring tea to the picnic');
-    assert.equal(reminder?.turnId, turnId);
-    assert(snapshot.results.some(result => result.turnId === turnId && result.sourceIds.includes(id) && result.status === 'completed' && result.answers.length > 0));
-    assert.equal('draft' in snapshot, false);
+    reader = await nativeSyncReader(partner);
+    await waitFor('reminder sync', async () => reader!.rows().some(row => row.messageId === id)
+      && reader!.rows().some(row => row.turnId === turnId && row.role === 'agent' && !!row.text));
+    const reminder = reader.rows().find(row => row.messageId === id)!;
+    assert.equal(reminder.text, 'Bring tea to the picnic'); assert.equal(reminder.turnId, turnId);
+    assert.equal(JSON.parse(reminder.renderJson).source?.kind, 'reminder');
     assert.equal(listAlarms(path).length, 0);
+    await reader.close(); reader = undefined;
     await stage('shutdown: Partner native process', () => partner.close());
     assert.match(await readFile(f.appServer.env.FAKE_SERVER_LIFECYCLE!, 'utf8'), /^exited:\d+:0$/);
     const resumed = await stage('startup: restart Partner', () => f.createPartner({ now: () => clock }));
     await resumed.checkAlarms();
-    const afterRestart = await resumed.snapshot();
-    assert.equal(afterRestart.messages.find(message => message.id === id)?.input, 'Bring tea to the picnic');
-    assert.equal(afterRestart.messages.find(message => message.id === id)?.alarm, true);
-    assert(afterRestart.results.some(result => result.turnId === turnId && result.sourceIds.includes(id) && result.status === 'completed' && result.answers.length > 0));
+    reader = await nativeSyncReader(resumed);
+    await waitFor('reminder sync after restart', async () => reader!.rows().some(row => row.messageId === id)
+      && reader!.rows().some(row => row.turnId === turnId && row.role === 'agent' && !!row.text));
+    const afterRestart = reader.rows().find(row => row.messageId === id)!;
+    assert.equal(afterRestart.text, 'Bring tea to the picnic');
+    assert.equal(JSON.parse(afterRestart.renderJson).source?.kind, 'reminder');
+    await reader.close(); reader = undefined;
     assert.equal(await assertNativeTurn(f, id, 'Bring tea to the picnic'), turnId);
     assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
-  } finally { await stage('shutdown: fixture resources', () => f.close()); }
+  } finally { await reader?.close(); await stage('shutdown: fixture resources', () => f.close()); }
 });
 
 test('a rejected one-shot start retries when Codex becomes available', async () => {
   const f = await fixture();
+  f.appServer.env!.FAKE_REJECT_START_INVALID = 'true';
+  let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   const clock = Date.parse('2026-09-30T01:01:00Z');
   mock.timers.enable({ apis: ['setInterval'] });
   try {
@@ -254,14 +260,103 @@ test('a rejected one-shot start retries when Codex becomes available', async () 
     await partner.checkAlarms();
     await waitForNativeTurn(f.directory, id);
     const turnId = await assertNativeTurn(f, id, 'Try again later');
-    await waitForHistory(partner, turnId);
     await partner.checkAlarms();
     const snapshot = await partner.snapshot();
-    assert(snapshot.results.some(result => result.turnId === turnId && result.sourceIds.includes(id) && result.status === 'completed' && result.answers.length > 0));
+    reader = await nativeSyncReader(partner);
+    await waitFor('rejected reminder retry sync', async () => reader!.rows().some(row => row.messageId === id && row.turnId === turnId)
+      && reader!.rows().some(row => row.turnId === turnId && row.role === 'agent' && !!row.text));
     assert.equal('draft' in snapshot, false);
     assert.equal(listAlarms(path).length, 0);
     assert.equal(await assertNativeTurn(f, id, 'Try again later'), turnId);
-  } finally { mock.timers.reset(); await stage('shutdown: fixture resources', () => f.close()); }
+  } finally { mock.timers.reset(); await reader?.close(); await stage('shutdown: fixture resources', () => f.close()); }
+});
+
+test('an internal error leaves an alarm unknown across checks and restart', async () => {
+  const f = await fixture();
+  let clock = Date.parse('2026-09-30T00:59:59Z');
+  try {
+    const path = partnerPaths(f.workspace).alarms;
+    const alarm = createAlarm(path, 'Internal error reminder', { kind: 'once', at: '2026-09-30T09:00:00+08:00' }, clock - 2 * 60 * 60_000);
+    const id = `alarm:${alarm.id}:${alarm.nextAt}`;
+    await f.rejectStart(true);
+    let partner = await f.createPartner({ now: () => clock });
+    clock += 2_000;
+    await partner.checkAlarms();
+    await f.rejectStart(false);
+    await partner.checkAlarms();
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+    assert((await partner.snapshot()).messages.some(message => message.id === id && message.delivery === 'unresolved'));
+    await partner.close();
+    partner = await f.createPartner({ now: () => clock });
+    await partner.checkAlarms();
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+    assert((await partner.snapshot()).messages.some(message => message.id === id && message.delivery === 'unresolved'));
+    assert.deepEqual(listAlarms(path), [alarm]);
+    clock += 120_000;
+    await partner.checkAlarms();
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+    assert.deepEqual(listAlarms(path), [alarm]);
+  } finally { await f.close(); }
+});
+
+for (const schedule of [
+  { kind: 'daily' as const, hour: 9, minute: 0, timeZone: 'Asia/Taipei' },
+  { kind: 'interval' as const, everyMinutes: 5 },
+]) test(`an unknown ${schedule.kind} occurrence does not freeze later occurrences`, async () => {
+  const f = await fixture();
+  let clock = Date.parse('2026-09-30T00:00:00Z');
+  try {
+    const path = partnerPaths(f.workspace).alarms;
+    const alarm = createAlarm(path, 'Recurring reminder', schedule, clock);
+    const firstId = `alarm:${alarm.id}:${alarm.nextAt}`;
+    await f.rejectStart(true);
+    const partner = await f.createPartner({ now: () => clock });
+    clock = alarm.nextAt;
+    await partner.checkAlarms();
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+    assert.ok(await partner.historyStore.inputPayload(firstId));
+    clock += 60_001;
+    await partner.checkAlarms();
+    const next = listAlarms(path)[0]!;
+    assert.ok(next.nextAt > clock);
+    assert.ok(await partner.historyStore.inputPayload(firstId));
+    assert.equal(await partner.historyStore.inputSegment(firstId), undefined);
+    await f.rejectStart(false);
+    clock = next.nextAt;
+    const secondId = `alarm:${alarm.id}:${next.nextAt}`;
+    await partner.checkAlarms();
+    await waitForNativeTurn(f.directory, secondId);
+    await partner.checkAlarms();
+    const starts = (await f.requests()).filter(request => request.method === 'turn/start');
+    assert.equal(starts.filter(request => (request.params as { clientUserMessageId?: string }).clientUserMessageId === firstId).length, 1);
+    assert.equal(starts.filter(request => (request.params as { clientUserMessageId?: string }).clientUserMessageId === secondId).length, 1);
+    assert.ok(await partner.historyStore.inputPayload(firstId));
+    assert.equal(await partner.historyStore.inputSegment(firstId), undefined);
+  } finally { await f.close(); }
+});
+
+test('a definitively rejected one-shot start can retry after restart within grace', async () => {
+  const f = await fixture();
+  f.appServer.env!.FAKE_REJECT_START_INVALID = 'true';
+  let clock = Date.parse('2026-09-30T00:59:59Z');
+  try {
+    const path = partnerPaths(f.workspace).alarms;
+    const alarm = createAlarm(path, 'Retry after restart', { kind: 'once', at: '2026-09-30T09:00:00+08:00' }, clock - 2 * 60 * 60_000);
+    const id = `alarm:${alarm.id}:${alarm.nextAt}`;
+    await f.rejectStart(true);
+    let partner = await f.createPartner({ now: () => clock });
+    clock += 2_000;
+    await partner.checkAlarms();
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+    assert.deepEqual(listAlarms(path), [alarm]);
+    await partner.close();
+    await f.rejectStart(false);
+    partner = await f.createPartner({ now: () => clock });
+    await partner.checkAlarms();
+    await waitForNativeTurn(f.directory, id);
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 2);
+    await assertNativeTurn(f, id, 'Retry after restart');
+  } finally { await f.close(); }
 });
 
 test('an ambiguous one-shot start waits for restart reconciliation and never becomes a Human draft', async () => {
@@ -287,15 +382,12 @@ test('an ambiguous one-shot start waits for restart reconciliation and never bec
     await stage('shutdown: Partner native process', () => partner.close());
     f.appServer.env!.FAKE_HOLD_METHOD = '';
     partner = await stage('startup: restart Partner', () => f.createPartner({ now: () => clock }));
-    await waitForNativeTurn(f.directory, id);
-    const turnId = await assertNativeTurn(f, id, 'Resume the picnic reminder');
-    await waitForHistory(partner, turnId);
     await partner.checkAlarms();
     const snapshot = await partner.snapshot();
-    assert(snapshot.results.some(result => result.turnId === turnId && result.sourceIds.includes(id) && result.status === 'completed' && result.answers.length > 0));
+    assert(snapshot.messages.some(message => message.id === id && message.delivery === 'unresolved'));
     assert.equal('draft' in snapshot, false);
-    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 2);
-    assert.equal(listAlarms(path).length, 0);
+    assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1);
+    assert.deepEqual(listAlarms(path), [alarm]);
   } finally { await stage('shutdown: fixture resources', () => f.close()); }
 });
 
