@@ -119,8 +119,13 @@ test('shared reminder keeps native source and ordinary display text', async () =
     clock += 61 * 60_000;
     const partner = await f.createPartner({ now: () => clock });
     const backend = createCodexChatBackend(partner);
-    await eventually(async () => (await backend.read()).messages.some(m => m.source?.kind === 'reminder'));
-    const m = (await backend.read()).messages.find(m => m.source?.kind === 'reminder')!;
+    const observed: { message?: ChatMessage } = {};
+    await eventually(async () => {
+      observed.message = (await backend.read()).messages.find(m => m.source?.kind === 'reminder');
+      return !!observed.message;
+    });
+    const m = observed.message;
+    assert.ok(m);
     assert.equal(m.text, 'Bring tea');
     assert.deepEqual(m.source, { kind: 'reminder', reminderId: alarm.id, occurrenceId: m.id });
     assert.equal(m.role, 'user');
