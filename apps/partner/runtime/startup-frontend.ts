@@ -9,8 +9,32 @@ import { requireAuthMarker } from './frontend-contract.ts';
 
 type Hashes = Record<string, string>;
 type Manifest = { revision: string; browser: Hashes; contracts: Hashes; licenses: Hashes };
-type Run = (command: string, args: string[], cwd: string, home: string, timeout: number) => Promise<string>;
+type Run = (command: string, args: string[], cwd: string, home: string, timeout: number, input?: string) => Promise<string>;
 const sha = /^[a-f0-9]{40}$/u;
+const forgejo = 'https://code.sfang.space';
+const packageApi = `${forgejo}/api/v1/packages/LamplitIsles`;
+
+async function packageToken(path: string): Promise<string> {
+  let text: string;
+  try { text = await readFile(path, 'utf8'); }
+  catch { throw new Error('Cannot read the configured npm user credentials for App packages'); }
+  const exact = new Set<string>(), host = new Set<string>();
+  for (const line of text.split(/\r?\n/u)) {
+    const entry = /^\s*(\/\/[^\s=]+):_authToken\s*=\s*(\S+)\s*$/iu.exec(line);
+    if (!entry) continue;
+    let url: URL;
+    try { url = new URL(`https:${entry[1]}`); } catch { continue; }
+    if (url.origin !== forgejo || !/^\/api\/packages\/[^/]+\/npm\/?$/u.test(url.pathname)) continue;
+    const token = entry[2]!;
+    host.add(token);
+    if (url.pathname.replace(/\/$/u, '') === '/api/packages/LamplitIsles/npm') exact.add(token);
+  }
+  const candidates = exact.size ? exact : host;
+  if (candidates.size !== 1) throw new Error(candidates.size ? 'Conflicting npm App package credentials' : 'Missing npm App package credential');
+  const token = [...candidates][0]!;
+  if (!/^[A-Za-z0-9._~+/-]+=*$/u.test(token)) throw new Error('Invalid npm App package credential');
+  return token;
+}
 
 // Never forward Partner's credentials, workspace or arbitrary service environment to download commands.
 function buildEnvironment(home: string): NodeJS.ProcessEnv {
@@ -21,11 +45,12 @@ function buildEnvironment(home: string): NodeJS.ProcessEnv {
   return env;
 }
 
-export const runFrontendCommand: Run = (command, args, cwd, home, limit) => new Promise((resolve, reject) => {
-  const child = spawn(command, args, { cwd, env: buildEnvironment(home), detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+export const runFrontendCommand: Run = (command, args, cwd, home, limit, input) => new Promise((resolve, reject) => {
+  const child = spawn(command, args, { cwd, env: buildEnvironment(home), detached: process.platform !== 'win32', stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+  if (child.stdin) { child.stdin.on('error', () => {}); child.stdin.end(input); }
   let output = ''; let errorOutput = ''; let stopped = '';
-  child.stdout.on('data', data => { output = (output + data).slice(-1024 * 1024); });
-  child.stderr.on('data', data => { errorOutput = (errorOutput + data).slice(-8192); });
+  child.stdout!.on('data', data => { output = (output + data).slice(-1024 * 1024); });
+  child.stderr!.on('data', data => { errorOutput = (errorOutput + data).slice(-8192); });
   const signal = (reason: string) => {
     if (stopped) return;
     stopped = reason;
@@ -131,7 +156,7 @@ async function extractFrontend(archive: string, destination: string): Promise<vo
 }
 
 /** Test seams are passed directly by callers; production always uses canonical URLs and fixed cache. */
-export async function prepareFrontend(selector: string, runtimeUrl: string, options: { cache?: string; execute?: Run; expectedContracts?: Hashes } = {}): Promise<string> {
+export async function prepareFrontend(selector: string, runtimeUrl: string, options: { cache?: string; execute?: Run; expectedContracts?: Hashes; npmrc?: string } = {}): Promise<string> {
   if (selector !== 'latest' && !sha.test(selector)) throw new Error('Frontend must be latest or a full lowercase commit SHA');
   const cache = options.cache ?? join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'lamplitisles', 'codex-for-love', 'frontend');
   const expected = options.expectedContracts ?? await runtimeContracts(runtimeUrl);
@@ -151,12 +176,76 @@ export async function prepareFrontend(selector: string, runtimeUrl: string, opti
   try {
     await mkdir(home, { mode: 0o700 });
     checkInterrupted();
+    let token: string | undefined;
+    const request = async (url: string, output: string, download = false) => {
+      checkInterrupted();
+      token ??= await packageToken(options.npmrc ?? process.env.npm_config_userconfig ?? process.env.NPM_CONFIG_USERCONFIG ?? join(homedir(), '.npmrc'));
+      checkInterrupted();
+      let status: string;
+      try {
+        status = await execute('curl', ['--disable', '--config', '-', '--silent', '--show-error', '--proto', '=https',
+          '--max-time', download ? '120' : '60', '--max-filesize', download ? '134217728' : '1048576',
+          '--output', output, '--write-out', '%{http_code}', url], stage, home, download ? 125_000 : 65_000,
+        `header = "Authorization: token ${token}"\n`);
+      } catch {
+        checkInterrupted();
+        throw new Error('App package request failed; check network and package access');
+      }
+      checkInterrupted();
+      if (!/^2\d\d$/u.test(status)) throw new Error(`App package request returned HTTP ${/^\d{3}$/u.test(status) ? status : 'invalid status'}`);
+    };
+    const files = async (revision: string) => {
+      const path = join(stage, 'files.json');
+      await request(`${packageApi}/generic/lamplit-app/${revision}/files`, path);
+      let entries: unknown;
+      try { entries = JSON.parse(await readFile(path, 'utf8')); }
+      catch { throw new Error('Invalid App package file metadata'); }
+      if (!Array.isArray(entries)) throw new Error('Invalid App package file metadata');
+      return entries as Array<{ name?: unknown; sha256?: unknown }>;
+    };
+    const browserDigest = (revision: string, entries: Array<{ name?: unknown; sha256?: unknown }>) => {
+      if (!entries.length || entries.some(entry => !entry || typeof entry.name !== 'string' || !entry.name.trim()
+        || entry.name !== entry.name.trim() || /[\\/\u0000-\u001f\u007f]/u.test(entry.name) || entry.name === '.' || entry.name === '..')) {
+        throw new Error(`Invalid App package file metadata for ${revision}`);
+      }
+      const matches = entries.filter(entry => entry && entry.name === `lamplit-app-${revision}.tar.gz`);
+      if (!matches.length) {
+        if (entries.length === 1 && entries[0]!.name === `lamplit-contracts-${revision}.tar.gz`) return undefined;
+        throw new Error(`Invalid App package file metadata for ${revision}`);
+      }
+      if (matches.length !== 1 || typeof matches[0]!.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(matches[0]!.sha256)) throw new Error(`Invalid SHA-256 metadata for App ${revision}`);
+      return matches[0]!.sha256;
+    };
     let revision = selector;
+    let digest: string | undefined;
     if (selector === 'latest') {
-      const data = await execute('curl', ['--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https', '--max-time', '60', 'https://api.github.com/repos/LamplitIsles/lamplit-app/branches/main'], stage, home, 65_000);
-      const resolved = (JSON.parse(data) as { commit?: { sha?: unknown } } | null)?.commit?.sha;
-      if (typeof resolved !== 'string' || !sha.test(resolved)) throw new Error('Canonical App main did not resolve to a full lowercase commit SHA');
-      revision = resolved;
+      const packages: Array<{ version: string; created: number }> = [];
+      const seen = new Set<string>();
+      const pages = new Set<string>();
+      for (let page = 1; ; page++) {
+        const path = join(stage, 'packages.json');
+        await request(`${packageApi}?type=generic&q=lamplit-app&limit=50&page=${page}`, path);
+        let data: unknown;
+        try { data = JSON.parse(await readFile(path, 'utf8')); }
+        catch { throw new Error('Invalid App package listing'); }
+        if (!Array.isArray(data)) throw new Error('Invalid App package listing');
+        const fingerprint = createHash('sha256').update(JSON.stringify(data)).digest('hex');
+        if (pages.has(fingerprint)) throw new Error('Repeated App package listing page');
+        pages.add(fingerprint);
+        for (const entry of data) {
+          if (!entry || entry.type !== 'generic' || entry.name !== 'lamplit-app' || typeof entry.version !== 'string' || !sha.test(entry.version)) continue;
+          const created = typeof entry.created_at === 'string' ? Date.parse(entry.created_at) : NaN;
+          if (!Number.isFinite(created) || seen.has(entry.version)) throw new Error('Invalid or repeated App package listing');
+          seen.add(entry.version); packages.push({ version: entry.version, created });
+        }
+        if (data.length < 50) break;
+      }
+      packages.sort((a, b) => b.created - a.created || b.version.localeCompare(a.version));
+      for (const candidate of packages) {
+        const found = browserDigest(candidate.version, await files(candidate.version));
+        if (found) { revision = candidate.version; digest = found; break; }
+      }
+      if (!digest) throw new Error('No published App browser archive found');
     }
     checkInterrupted();
     console.log(`Resolved frontend App ${revision} (${selector})`);
@@ -165,13 +254,12 @@ export async function prepareFrontend(selector: string, runtimeUrl: string, opti
     try { await access(candidate); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') exists = false; else throw error; }
     if (!exists) {
       const archive = join(stage, 'frontend.tar.gz');
-      const url = `https://github.com/LamplitIsles/lamplit-app/releases/download/app-${revision}/lamplit-app-${revision}.tar.gz`;
-      try {
-        await execute('curl', ['--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https', '--max-time', '120', '--max-filesize', '134217728', '--output', archive, url], stage, home, 125_000);
-      } catch (error) {
-        throw new Error(`Cannot download App ${revision} from ${url}; its package may still be publishing. Retry when available. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
-      }
+      digest ??= browserDigest(revision, await files(revision));
+      if (!digest) throw new Error(`App ${revision} browser archive is not published`);
+      const url = `${forgejo}/api/packages/LamplitIsles/generic/lamplit-app/${revision}/lamplit-app-${revision}.tar.gz`;
+      await request(url, archive, true);
       checkInterrupted();
+      if (createHash('sha256').update(await readFile(archive)).digest('hex') !== digest) throw new Error(`App ${revision} archive SHA-256 mismatch`);
       const built = join(stage, 'candidate'); await mkdir(built);
       await extractFrontend(archive, built);
       await verifyFrontend(built, revision, expected);

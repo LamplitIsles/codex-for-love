@@ -551,18 +551,21 @@ frontend = "latest"
 # Or set frontend to a compatible full 40-character lowercase commit SHA.
 ```
 
-`latest` resolves the public GitHub mirror of App `main` at every startup, so it trusts future
-main commits and requires network even when that revision is cached. A full
+`latest` resolves the newest published App browser package at every startup and
+requires network even when that revision is cached. A full
 lowercase 40-character SHA fixes the version and can reuse an intact cache
 offline. Other values fail configuration validation. CFL logs the resolved SHA
 before listening. To roll back, select a previously known SHA and restart; reload
 old browser pages after restart so their HTML and assets are from the same version.
 
-First preparation needs Node 24, `curl`, and access to the public GitHub release. CFL downloads
-`lamplit-app-<SHA>.tar.gz` from the `app-<SHA>` release; it never
-builds App on the service host. A freshly merged `main` may resolve before the
-package is published: wait for App CI and retry, or select a known compatible
-full SHA. Prepared resources, source revision, compiled contract hashes and
+First preparation needs Node 24, `curl`, and package read access to `code.sfang.space`.
+CFL reads the service account's npm user configuration (`npm_config_userconfig`,
+or `~/.npmrc` by default). It prefers the LamplitIsles registry token and accepts
+one unambiguous token for another package registry on the same host. Credentials
+are sent only to that host. CFL checks the published SHA-256 before extracting
+`lamplit-app-<SHA>.tar.gz`; it never builds App on the service host. Versions
+without a browser archive are skipped; an incompatible newest archive fails
+startup rather than selecting an older one. Prepared resources, source revision, compiled contract hashes and
 licenses live in `$XDG_CACHE_HOME/lamplitisles/codex-for-love/frontend` (or
 `~/.cache/lamplitisles/codex-for-love/frontend`). Protect this cache like the
 service account. Each entry is rechecked before every use. Download failure,

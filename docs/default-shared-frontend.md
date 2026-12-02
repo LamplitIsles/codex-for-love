@@ -237,9 +237,9 @@ The historical voice runner and fake relay are retired. Current preparation uses
 published contract archive; frozen acceptance identities in IMPORTS remain
 separate from current resource hashes.
 
-Public GitHub release reachability for the pinned SHA is a hosted CI prerequisite. Local
-isolated source acceptance does not establish that reachability or hosted CI
-success. The 2026-10-13 Owner authorization in spec #3739 supersedes the
+Hosted CI reads the pinned contracts archive from Forgejo. Local isolated
+source acceptance does not establish hosted CI success. The 2026-10-13 Owner
+authorization in spec #3739 supersedes the
 historical deployment hold. Workers prepare artifacts; Orc owns current-head
 review, merge, dev readiness and production promotion. Current host-local
 promotion follows [development environments](development-environments.md).

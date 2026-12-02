@@ -600,7 +600,7 @@ There is no `/slice` entry, UI fallback or asset-directory environment override.
 Platform owns hosted authentication, manifest, service worker and management;
 CFL does not register a service worker or serve management routes.
 
-CFL obtains App archives from public GitHub releases. It pins the published
+CFL obtains App archives from Forgejo Generic packages on `code.sfang.space`. It pins the published
 App commit in `lamplit-app.sha` and independently pins
 its public contract archive digest in `lamplit-contracts.sha256`. Preparation
 verifies both, exports, licenses and the protocol marker before frozen CFL
@@ -612,8 +612,9 @@ update the dependency lock deliberately if its metadata changes.
 the runtime and contracts using its explicit Rolldown dependency, licenses and
 `vendor/source.json` (contracts and prepared license hashes), but no browser
 resources. At startup CFL prepares the selected App separately and verifies its
-compiled contracts against the runtime. `latest` resolves the public GitHub mirror of App `main` at
-each startup and fails if that revision's package is unavailable; a complete
+compiled contracts against the runtime. `latest` resolves the most recently published
+App browser archive at each startup, using the service account's npm registry credentials;
+incompatible published contracts fail startup. A complete
 verified cache selected by full SHA can be used offline.
 See [source preparation and isolated acceptance](docs/default-shared-frontend.md)
 for complete artifacts and the verification boundary.
