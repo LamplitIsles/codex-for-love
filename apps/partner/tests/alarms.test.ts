@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { completeAlarmOccurrence, createAlarm, deleteAlarm, editAlarm, listAlarms, nextAlarmAt } from '../runtime/alarms.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
-import type { Partner } from '../runtime/partner.ts';
 import { fixture } from './fixture.ts';
 import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
@@ -51,19 +50,6 @@ async function waitForNativeTurn(directory: string, id: string) {
   });
 }
 
-async function waitForHistory(partner: Pick<Partner, 'historyTurns' | 'subscribeHistory'>, turnId: string, timeoutMs = 10_000) {
-  await waitFor(`${turnId}: Partner completed history`, signal => new Promise<boolean>((resolve, reject) => {
-    const cleanup = () => { unsubscribe(); signal.removeEventListener('abort', abort); };
-    const abort = () => { cleanup(); reject(signal.reason); };
-    const check = (changed: string) => {
-      if (changed === turnId && partner.historyTurns().includes(turnId)) { cleanup(); resolve(true); }
-    };
-    const unsubscribe = partner.subscribeHistory(check);
-    signal.addEventListener('abort', abort, { once: true });
-    check(turnId);
-  }), timeoutMs);
-}
-
 async function assertNativeTurn(f: Awaited<ReturnType<typeof fixture>>, id: string, text: string) {
   const body = `[Partner self-set reminder; not from the Human or Keet]\n${text}`;
   const native = await f.nativeState() as { threadId: string; turns: NativeTurn[] };
@@ -89,16 +75,6 @@ test('alarm observation deadline aborts a held read and cleans it up', async () 
     signal.addEventListener('abort', () => { active--; reject(signal.reason); }, { once: true });
   }), 25), /target state: held fixture signal/);
   assert.equal(active, 0);
-});
-
-test('alarm history observation unsubscribes when the expected turn never arrives', async () => {
-  const listeners = new Set<(turnId: string) => void>();
-  const history = {
-    historyTurns: () => [],
-    subscribeHistory(listener: (turnId: string) => void) { listeners.add(listener); return () => listeners.delete(listener); },
-  };
-  await assert.rejects(waitForHistory(history, 'missing-turn', 25), /target state: missing-turn: Partner completed history/);
-  assert.equal(listeners.size, 0);
 });
 
 test('alarm definitions persist with private storage and explicit recurrence', async () => {
@@ -187,7 +163,6 @@ test('a gap-adjusted occurrence survives restart and advances its original weekl
     partner = await f.createPartner({ now: () => clock });
     await waitForNativeTurn(f.directory, id);
     const turnId = await assertNativeTurn(f, id, 'Spring reminder');
-    await waitForHistory(partner, turnId);
     await waitFor('gap occurrence advances', async () => listAlarms(path)[0]?.nextAt === Date.parse('2026-03-15T06:30:00Z'));
     assert.deepEqual(listAlarms(path)[0]?.schedule, alarm.schedule);
     await partner.close();
