@@ -462,8 +462,16 @@ test('retired acknowledged bodies still project normal steer sources after repea
     await partner.submit(first, 'normal first source');
     await eventually(async () => (await partner.snapshot()).typing);
     await partner.submit(second, 'normal second\nwith a line');
-    await f.holdProvider(false);
-    await eventually(async () => (await partner.snapshot()).messages.every((message) => message.delivery === 'acknowledged'));
+    await eventually(async () => {
+      const view = await partner.snapshot();
+      const activeTurnId = partner.historyActiveTurn();
+      if (!activeTurnId) return false;
+      for (const id of [first, second]) {
+        if (!view.messages.some(message => message.id === id && message.delivery === 'pending')
+          || (await partner.historyStore.inputSegment(id))?.turn_id !== activeTurnId || await partner.historyStore.inputPayload(id)) return false;
+      }
+      return true;
+    });
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const view = await partner.snapshot();
       assert.deepEqual(view.messages.map((message) => [message.id, message.input]), [
@@ -472,6 +480,13 @@ test('retired acknowledged bodies still project normal steer sources after repea
       ]);
       assert.deepEqual(view.results?.[0]?.sourceIds, [first, second]);
     }
+    await f.holdProvider(false);
+    await eventually(async () => (await f.nativeState()).turns.some((turn: { status: string; items: Array<{ clientId?: string }> }) =>
+      turn.status === 'completed' && [first, second].every(id => turn.items.some(item => item.clientId === id))));
+    await eventually(async () => {
+      await partner.historyFence();
+      return !partner.historyActiveTurn() && !partner.historyTerminalPending();
+    });
     await partner.close();
     const store = new Store(partnerPaths(f.workspace).database);
     try {
@@ -490,7 +505,7 @@ test('retired acknowledged bodies still project normal steer sources after repea
       ]);
       assert.equal(reader.rows().filter(row => row.role === 'agent' && row.text).length, 1);
     } finally { await reader.close(); }
-  } finally { await partner.close(); await f.close(); }
+  } finally { try { await f.holdProvider(false); } finally { await partner.close(); await f.close(); } }
 });
 
 for (const [condition, environment] of [
