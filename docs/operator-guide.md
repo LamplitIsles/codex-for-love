@@ -414,6 +414,14 @@ updates. CFL sets `view.before` to `null`. An older script that calls
 that text and exposes its generic request error instead. History paging on
 other Chord hosts follows each host's contract.
 
+When two adjacent completed turns share the same plain text input, history
+backfill shows the input once, followed by the earlier reply and then the
+later reply. Separate sends with different IDs remain separate even when
+their text matches. If synchronization previously stopped at this overlap,
+CFL resumes from the saved checkpoint and inserts the earlier reply between
+the existing input and the later reply. The original receipt and synchronized
+events remain valid. No reset or resubmission is needed.
+
 When a chat projection schema changes, the Node LiveStore adapter rebuilds the
 local derived SQLite state from its existing event log under the same store ID.
 The adapter retains the old derived state file. This rebuild is not a reset:

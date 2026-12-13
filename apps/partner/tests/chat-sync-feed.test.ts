@@ -226,7 +226,12 @@ test('an existing installation aligns a disjoint recent page without moving opti
   } as unknown as SyncChatBackend;
   const progress = transientProgress('g');
   let finished = false;
-  progress.advance = async (expected, change) => { const next = { ...expected, ...change }; if (next.older?.done) finished = true; return next; };
+  progress.advance = async (expected, change) => {
+    const next = { ...expected, ...change };
+    // Alignment can exhaust older history before the first forward read.
+    if (next.older?.done && next.newer?.lastMessageId === 'recent') finished = true;
+    return next;
+  };
   let failure: string | undefined;
   let feed: Awaited<ReturnType<typeof startChatSyncFeed>> | undefined;
   try {
