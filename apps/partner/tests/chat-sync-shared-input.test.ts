@@ -74,8 +74,9 @@ test('conflicting ' + field + ' cannot confirm or advance the older page', async
   assert.deepEqual(h.rows().map(row => row.messageId), ['U', 'B', 'B']);
 });
 
-test('backfill resumes before and after committing A without replacing any published event', async t => {
-  const h = await history(t, [turn('P', 'previous'), turn('A'), turn('B')]);
+for (const last of ['B', 'C']) test('backfill resumes before and after committing A with replies through ' + last, async t => {
+  const later = last === 'C' ? ['B', 'C'] : ['B'];
+  const h = await history(t, [turn('P', 'previous'), turn('A'), ...later.map(id => turn(id))]);
   const project = h.native.project;
   h.native.project = async (...args) => {
     if (args[0].id === 'turn-A') throw new Error('fixture stopped before A');
@@ -83,13 +84,13 @@ test('backfill resumes before and after committing A without replacing any publi
   };
   assert.equal(await h.run(), 'projection_failed');
   const existing = h.rows();
-  assert.deepEqual(existing.map(row => row.messageId), ['U', 'B', 'B']);
+  assert.deepEqual(existing.map(row => row.messageId), ['U', ...later.flatMap(id => [id, id])]);
   assert.equal(existing[0]!.operationId, 'U');
-  assert.equal(existing[0]!.turnId, 'turn-B');
+  assert.equal(existing[0]!.turnId, 'turn-' + last);
   const before = structuredClone(h.progress.checkpoint);
   assert.equal(before.older?.afterMessageId, 'U');
   assert.equal(before.older?.done, false);
-  assert.equal(before.newer?.turnId, 'turn-B');
+  assert.equal(before.newer?.turnId, 'turn-' + last);
 
   h.native.project = project;
   const confirm = h.progress.confirm;
@@ -97,7 +98,7 @@ test('backfill resumes before and after committing A without replacing any publi
   assert.equal(await h.run(), 'projection_failed');
   assert.deepEqual(h.progress.checkpoint, before);
   const pending = h.rows();
-  assert.deepEqual(pending.map(row => row.messageId), ['U', 'A', 'A', 'B', 'B']);
+  assert.deepEqual(pending.map(row => row.messageId), ['U', 'A', 'A', ...later.flatMap(id => [id, id])]);
   assert.deepEqual(pending.filter(row => row.messageId !== 'A'), existing);
   assert.deepEqual(pending.slice(1, 3).map(row => row.displayText), ['A.\n', 'Second.\n']);
   assert.ok(pending[0]!.orderKey < pending[1]!.orderKey && pending[2]!.orderKey < pending[3]!.orderKey);
@@ -106,7 +107,7 @@ test('backfill resumes before and after committing A without replacing any publi
   assert.equal(await h.run(), undefined);
   assert.deepEqual(h.confirmations.slice(-2), [['U', 'A'], ['previous', 'P']]);
   assert.deepEqual(h.rows().slice(3), pending);
-  assert.deepEqual(h.progress.checkpoint.upstream, { position: 8, digest: '0'.repeat(64) });
+  assert.deepEqual(h.progress.checkpoint.upstream, { position: existing.length + 5, digest: '0'.repeat(64) });
   assert.equal(h.progress.checkpoint.older?.done, true);
   const finished = h.rows();
   const count = h.confirmations.length;
@@ -120,4 +121,44 @@ test('an empty intervening turn cannot make a distant input an adjacent overlap'
   assert.equal(h.progress.checkpoint.older?.done, false);
   assert.deepEqual(h.confirmations, [['U', 'B'], []]);
   assert.deepEqual(h.rows().map(row => row.messageId), ['U', 'B', 'B']);
+});
+
+test('three completed turns share one input and preserve native reply order', async t => {
+  const h = await history(t, [turn('A'), turn('B'), turn('C')]);
+  assert.equal(await h.run(), undefined);
+  assert.deepEqual(h.confirmations, [['U', 'C'], ['U', 'B'], ['U', 'A']]);
+  assert.deepEqual(h.rows().map(row => [row.messageId, row.turnId, row.displayText]), [
+    ['U', 'turn-C', 'question'],
+    ...['A', 'B', 'C'].flatMap(id => [[id, 'turn-' + id, id + '.\n'], [id, 'turn-' + id, 'Second.\n']]),
+  ]);
+});
+
+test('A cannot skip the published B when native history claims C follows A', async t => {
+  const h = await history(t, [turn('A'), turn('B'), turn('C')]);
+  const page = h.native.historyTurnPage;
+  let beforeA: typeof h.progress.checkpoint | undefined;
+  h.native.historyTurnPage = async (...args) => {
+    const result = await page(...args);
+    if (args[1] === 'asc' && result.turn?.id === 'turn-B' && h.confirmations.at(-1)?.includes('B')) {
+      beforeA = structuredClone(h.progress.checkpoint);
+      return { ...result, turn: { ...result.turn, id: 'turn-C' } };
+    }
+    return result;
+  };
+  assert.equal(await h.run(), 'projection_failed');
+  assert.deepEqual(h.confirmations, [['U', 'C'], ['U', 'B']]);
+  assert.deepEqual(h.progress.checkpoint, beforeA);
+  assert.deepEqual(h.rows().map(row => row.messageId), ['U', 'B', 'B', 'C', 'C']);
+  assert.equal(h.progress.checkpoint.older?.done, false);
+});
+
+test('A cannot reuse an input without a published turn association', async t => {
+  const h = await history(t, [turn('A'), turn('B')]);
+  const project = h.native.project;
+  h.native.project = async (...args) => (await project(...args)).map(message =>
+    message.turnId === 'turn-B' && message.role === 'user' ? { ...message, turnId: null } : message);
+  assert.equal(await h.run(), 'projection_failed');
+  assert.equal(h.rows()[0]!.turnId, null);
+  assert.deepEqual(h.confirmations, [['U', 'B']]);
+  assert.equal(h.progress.checkpoint.older?.done, false);
 });
