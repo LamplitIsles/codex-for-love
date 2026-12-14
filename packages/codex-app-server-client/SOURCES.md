@@ -12,9 +12,9 @@ This repository is an independently written client for public Codex interfaces.
 
 ## Pinned protocol provenance
 
-- CLI package: `@openai/codex@0.170.0`
-- Open-source tag: `rust-v0.170.0`
-- Open-source commit: `29eb79e9866b3262a777fdf8195c1b9e63684c91`
+- CLI package: `@openai/codex@0.177.4`
+- Open-source tag: `rust-v0.177.4`
+- Open-source commit: `50c90d2e9294930c2a5ee77eb106498f1e2a096e`
 - Method-map source: `codex-rs/app-server-protocol/src/protocol/common.rs`
 
 The CLI generates `src/generated/protocol/` and `schemas/`. A deterministic post-generation
@@ -22,7 +22,9 @@ normalization changes Rust 64-bit integer TypeScript fields from `bigint` to `nu
 matching the lossless JSONL runtime representation. The public Rust `client_request_definitions!`
 and `server_request_definitions!` tables supply method-to-response associations recorded in
 `protocol-methods.json`. Generation verifies that these tables exactly match the CLI-generated
-request unions and that every response type exists.
+request unions and that every response type exists. The generator maps
+`v2/DynamicToolCallResult` to the base JSON bundle's `DynamicToolCallResponse`
+definition for content items, structured output and errors.
 
 Runtime validation compiles the pinned aggregate Schema plus generated standalone server-response
 Schema. Unknown method names remain forward-compatible. The generator records the three deprecated
@@ -30,9 +32,9 @@ client responses for which the upstream CLI exports TypeScript but no JSON Schem
 cannot silently regress into a claim of complete runtime coverage.
 
 The prior 0.154.0 schema required a `namespaceTools` capability that the
-native 0.164.0 response omitted. The 0.170.0 schema declares only
+native 0.164.0 response omitted. The 0.177.4 schema declares only
 `imageGeneration` and `webSearch`; the historical override was removed.
-CFL's isolated native 0.170.0 loopback and strict validation checks cover its
+CFL's isolated native 0.177.4 loopback and strict validation checks cover its
 own usage, including the audio file ID and GCP request variants. They do not
 claim compatibility with every protocol workflow.
 

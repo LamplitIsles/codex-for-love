@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { DEFAULT_CODEX_MODEL } from './config.ts';
 
-export const WRITABLE_MODELS = ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.1-terra'] as const;
+export const WRITABLE_MODELS = [DEFAULT_CODEX_MODEL, 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.1-terra'] as const;
 const id = (max: number) => z.string().min(1).max(max).refine(value => value === value.trim() && !/[\r\n\u2028\u2029\x00-\x1f\x7f]/u.test(value));
 const modelId = id(200);
 export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -21,7 +21,7 @@ export const modelUnavailable = () => new ModelPreferenceError('model_unavailabl
 const stored = z.object({ model: z.enum(WRITABLE_MODELS), fast: z.boolean(), reasoningEffort: ReasoningPreference.optional() }).strict();
 export async function readModelPreference(path: string): Promise<ModelPreference> {
   try { const value = stored.parse(JSON.parse(await readFile(path, 'utf8'))); return { ...value, reasoningEffort: value.reasoningEffort ?? null }; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { model: DEFAULT_CODEX_MODEL, fast: true, reasoningEffort: null }; throw modelUnavailable(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { model: DEFAULT_CODEX_MODEL, fast: true, reasoningEffort: 'medium' }; throw modelUnavailable(); }
 }
 /** Stage without changing preference, then guard and commit without yielding. */
 export async function saveModelPreference(path: string, preference: ModelPreference, guard: () => void, committed: () => void) {

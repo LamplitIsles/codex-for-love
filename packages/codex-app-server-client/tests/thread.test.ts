@@ -156,6 +156,7 @@ function turn(id: string, status: Turn["status"]): Turn {
   return {
     id,
     rootTurnId: null,
+    clientTurnId: null,
     status,
     items: [],
     itemsView: "full",

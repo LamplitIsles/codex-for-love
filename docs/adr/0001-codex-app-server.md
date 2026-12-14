@@ -26,10 +26,10 @@ materialization errors remain durable application facts. The Companion does not
 call the app-server durable queue APIs. Official history is read through
 paginated thread APIs on startup, refresh and resume.
 
-CFL owns the app-server version contract, currently `0.170.0`; the main package pins its Forgejo release archive and digest. TOML does not support
+CFL owns the app-server version contract, currently `0.177.4`; the main package pins its Forgejo Generic Package archive and digest. TOML does not support
 `codex.version`. Legacy `codex.model` and `codex.fast` are accepted and ignored,
-without entering runtime Config. Settings persist model and Fast in one workspace
-preference, defaulting to `gpt-6.1-sol` and Fast on.
+without entering runtime Config. Settings persist model, effort and Fast in one workspace
+preference. An absent file selects `gpt-6.3-astra`, medium effort and Fast on.
 A project-local Codex config overlay declares the bundled
 Companion MCP and relationship-context hook. FlickNote and Web are optional
 operator-provided MCPs described by a static template; CFL neither injects them
@@ -54,7 +54,7 @@ is metadata and historical evidence, not a new user message.
 
 ## Customized local compaction
 
-The maintained Codex 0.159.1 patches add an explicit local-compaction override
+The maintained Codex patches add an explicit local-compaction override
 and neutral continuity prefix. With `codex.local_compaction` enabled, CFL
 starts the configured direct app-server, verifies its version through the SDK
 handshake, then passes the existing Owner prompt and override on thread start

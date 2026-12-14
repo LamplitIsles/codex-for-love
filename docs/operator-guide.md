@@ -113,10 +113,10 @@ perform a deployment cutover.
 
 - Node 24 (the root `package.json` declares `>=24`).
 - pnpm 11.22.0, pinned by `packageManager`.
-- Linux x64, `curl`, and access to the pinned Forgejo release for first startup.
-  The app-server and helper are Codex 0.170.0. macOS is not supported by this
+- Linux x64, `curl`, and Forgejo package read access for first startup.
+  The app-server and helper are Codex 0.177.4. macOS is not supported by this
   artifact path. The SDK protocol and runtime validation are generated from
-  Codex 0.170.0; CFL starts the app-server directly.
+  Codex 0.177.4; CFL starts the app-server directly.
 - An existing official Codex login. Run `codex login status` and complete the
   official device-auth login if necessary. The app does not read, copy, parse
   or refresh credentials itself.
@@ -125,11 +125,16 @@ perform a deployment cutover.
 
 Install a reviewed Forgejo snapshot tarball with npm's default public registry
 for its ordinary dependencies, then run `codex-for-love serve /path/to/partner.toml`.
-Public npm publication is paused. The launcher selects the pinned Forgejo
-`v0.170.0-cfl.1` archive, verifies its SHA-256 and caches its files under
+Public npm publication is paused. The launcher selects the pinned Forgejo Generic Package
+`v0.177.4-cfl.1` archive, verifies its SHA-256 and caches its files under
 `$XDG_CACHE_HOME/lamplitisles/codex-for-love/codex` (default `~/.cache`).
-Keep that cache private to the service account. A verified cache starts offline;
-missing or damaged files require a successful verified download. A download,
+Keep that cache private to the service account. Missing or damaged files require
+a verified download using the [same npm credentials as the App](#independent-frontend-selection).
+The launcher sends credentials only to `https://code.sfang.space` and rejects redirects.
+The Codex download allows 15 minutes, with 30 seconds to connect. A transfer below
+1 KiB/s for 60 seconds stops. A later start downloads from the beginning.
+An intact Codex cache requires neither credentials nor network. For offline startup,
+also select a verified cached App commit instead of `latest`. A download,
 archive, integrity or version failure stops startup. To update Codex, review the
 release identity, archive digest, file hashes and generated protocol together in
 a CFL change. The installed configuration omits `codex.command`; `codex.version`
@@ -284,7 +289,8 @@ pnpm --filter @lamplitisles/partner cli migrate-relationship-journal /path/to/pa
 The SDK probe uses isolated fixtures:
 
 ```sh
-pnpm --filter @lamplitisles/partner test:real-sdk
+CODEX_PATCHED_CODEX=/path/to/verified/bin/codex-app-server REQUIRE_CODEX_PATCHED=1 \
+  pnpm --filter @lamplitisles/partner test:real-sdk
 ```
 
 It verifies the SDK handshake and strict validation, native turn start and
@@ -311,7 +317,7 @@ the path passed to it:
 - Published installs select the standalone app-server through the main
   package's exact native dependency pin. Their configuration needs only
   optional `codex.home` and optional `local_compaction`; the initial
-  preferences are `gpt-6.1-sol` and Fast on. Checkout development may explicitly select
+  preferences are `gpt-6.3-astra`, medium effort and Fast on. Checkout development may explicitly select
   an app-server executable for its developer config.
   Settings save model, Fast and optional reasoning strength together in the
   workspace. Legacy Partner
@@ -575,8 +581,8 @@ before listening. To roll back, select a previously known SHA and restart; reloa
 old browser pages after restart so their HTML and assets are from the same version.
 
 First preparation needs Node 24, `curl`, and package read access to `code.sfang.space`.
-CFL reads the service account's npm user configuration (`npm_config_userconfig`,
-or `~/.npmrc` by default). It prefers the LamplitIsles registry token and accepts
+CFL reads the service account's npm user configuration from `npm_config_userconfig`,
+then `NPM_CONFIG_USERCONFIG`, defaulting to `~/.npmrc`. It prefers the LamplitIsles registry token and accepts
 one unambiguous token for another package registry on the same host. Credentials
 are sent only to that host. CFL checks the published SHA-256 before extracting
 `lamplit-app-<SHA>.tar.gz`; it never builds App on the service host. Versions
@@ -826,8 +832,10 @@ write automatically. Errors expose no paths or secrets.
 
 The private workspace `.lamplit/model-preference.json` stores model, Fast and
 nullable reasoning effort atomically. Without the file, defaults are
-`gpt-6.1-sol`, Fast on and no explicit effort. Older files without an effort remain
-valid. `codex.model` and `codex.fast` in Partner TOML are accepted and ignored.
+`gpt-6.3-astra`, Fast on and explicit `medium` effort for both new and resumed
+threads. This takes precedence over native reasoning settings. Existing files
+retain their saved model and Fast setting. A missing or null effort in a saved
+file follows the native baseline. `codex.model` and `codex.fast` in Partner TOML are accepted and ignored.
 Back up the preference with the workspace. Malformed saved JSON fails startup;
 stop Partner before restoring a known-good file. Removing it restores defaults.
 The feature is additive HTTP; compiled shared App contracts remain unchanged.

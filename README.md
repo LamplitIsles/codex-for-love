@@ -105,10 +105,15 @@ at startup; prebuilt browser resources are downloaded independently. See the
 
 ## Quick start
 
-The CLI supports **Linux x64** and requires Node 24, `curl` and an existing official Codex login. On first startup it downloads the pinned Codex 0.170.0 app-server and code-mode host from Forgejo, verifies the archive and caches the verified files; a valid cache works offline. CFL owns the app-server version contract; Settings select model and Fast; TOML configures other runtime options.
+The CLI supports **Linux x64** and requires Node 24, `curl` and an existing official Codex login.
+On first startup the launcher downloads the pinned Codex 0.177.4 app-server and code-mode host from
+Forgejo Generic Packages. It uses the same npm user credentials as the App for package read
+access to `code.sfang.space`. A verified private Codex cache works without credentials or network.
+For fully offline startup, also select an exact cached App revision. See the
+[operator guide](docs/operator-guide.md#install-check-and-run).
 
 CFL supports paginated native thread history. If an existing thread uses legacy
-history, use the pinned Codex `v0.170.0-cfl.1` executable to inspect it with
+history, use the pinned Codex `v0.177.4-cfl.1` executable to inspect it with
 `codex migrate-rollouts --thread <id>`. Migration is a separate explicit
 operation: add `--apply` only when ready to publish the native migration. CFL
 does not run the migration or replace a missing or legacy thread automatically.
@@ -216,8 +221,10 @@ written by other services. The listener's readiness log is not peer authenticati
 against replacement by another process under the same user.
 
 Model selection in Settings saves immediately. The choices are curated from
-models advertised by Codex, including `gpt-6.2-sol` when available. The default
-remains `gpt-6.1-sol` with Fast on and Codex's configured reasoning effort.
+models advertised by Codex, including `gpt-6.3-astra` when available. Without a
+saved preference file, new and resumed threads use `gpt-6.3-astra`, Fast on and
+explicit `medium` effort, overriding the native baseline. Saved preferences are
+preserved. Missing or null effort in a saved file follows Codex settings.
 Settings offers each model's supported reasoning strengths through Max; selecting
 Codex default clears the explicit preference. Changing models retains a supported
 strength and otherwise clears it. The preference lives in

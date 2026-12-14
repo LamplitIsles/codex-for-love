@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
-  "codexCliVersion": "0.170.0",
+  "codexCliVersion": "0.177.4",
   "source": {
     "repository": "https://github.com/openai/codex",
-    "tag": "rust-v0.170.0",
-    "commit": "29eb79e9866b3262a777fdf8195c1b9e63684c91",
+    "tag": "rust-v0.177.4",
+    "commit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
     "path": "codex-rs/app-server-protocol/src/protocol/common.rs"
   },
   "methods": [
@@ -281,6 +281,14 @@
       "variant": "ThreadSectionMove"
     },
     {
+      "method": "thread/environment/attach",
+      "response": {
+        "module": "v2/ThreadEnvironmentAttachResponse",
+        "name": "ThreadEnvironmentAttachResponse"
+      },
+      "variant": "ThreadEnvironmentAttach"
+    },
+    {
       "method": "thread/settings/update",
       "response": {
         "module": "v2/ThreadSettingsUpdateResponse",
@@ -497,6 +505,30 @@
       "variant": "ThreadSearch"
     },
     {
+      "method": "thread/search/stream",
+      "response": {
+        "module": "v2/ThreadSearchResponse",
+        "name": "ThreadSearchResponse"
+      },
+      "variant": "ThreadSearchStream"
+    },
+    {
+      "method": "thread/search/cancel",
+      "response": {
+        "module": "v2/ThreadSearchCancelResponse",
+        "name": "ThreadSearchCancelResponse"
+      },
+      "variant": "ThreadSearchCancel"
+    },
+    {
+      "method": "thread/search/stream/cancel",
+      "response": {
+        "module": "v2/ThreadSearchCancelResponse",
+        "name": "ThreadSearchCancelResponse"
+      },
+      "variant": "ThreadSearchStreamCancel"
+    },
+    {
       "method": "thread/searchOccurrences",
       "response": {
         "module": "v2/ThreadSearchOccurrencesResponse",
@@ -535,6 +567,14 @@
         "name": "ThreadTurnsListResponse"
       },
       "variant": "ThreadTurnsList"
+    },
+    {
+      "method": "thread/metadata/list",
+      "response": {
+        "module": "v2/ThreadMetadataListResponse",
+        "name": "ThreadMetadataListResponse"
+      },
+      "variant": "ThreadMetadataList"
     },
     {
       "method": "thread/items/list",
@@ -761,6 +801,14 @@
       "variant": "FsCreateDirectory"
     },
     {
+      "method": "fs/createUniqueDirectory",
+      "response": {
+        "module": "v2/FsCreateUniqueDirectoryResponse",
+        "name": "FsCreateUniqueDirectoryResponse"
+      },
+      "variant": "FsCreateUniqueDirectory"
+    },
+    {
       "method": "fs/getMetadata",
       "response": {
         "module": "v2/FsGetMetadataResponse",
@@ -913,6 +961,14 @@
       "variant": "ThreadTimelineList"
     },
     {
+      "method": "thread/realtime/list",
+      "response": {
+        "module": "v2/ThreadRealtimeListResponse",
+        "name": "ThreadRealtimeListResponse"
+      },
+      "variant": "ThreadRealtimeList"
+    },
+    {
       "method": "thread/realtime/listVoices",
       "response": {
         "module": "v2/ThreadRealtimeListVoicesResponse",
@@ -975,6 +1031,14 @@
         "name": "ModelProviderConfigWriteResponse"
       },
       "variant": "ModelProviderConfigWrite"
+    },
+    {
+      "method": "modelProvider/default/set",
+      "response": {
+        "module": "v2/ConfigWriteResponse",
+        "name": "ConfigWriteResponse"
+      },
+      "variant": "ModelProviderDefaultSet"
     },
     {
       "method": "modelProvider/capabilities/read",
@@ -1281,6 +1345,22 @@
       "variant": "GetAccountTokenUsage"
     },
     {
+      "method": "account/voiceSettings/read",
+      "response": {
+        "module": "v2/AccountVoiceSettingsReadResponse",
+        "name": "AccountVoiceSettingsReadResponse"
+      },
+      "variant": "AccountVoiceSettingsRead"
+    },
+    {
+      "method": "account/voiceSettings/write",
+      "response": {
+        "module": "v2/AccountVoiceSettingsWriteResponse",
+        "name": "AccountVoiceSettingsWriteResponse"
+      },
+      "variant": "AccountVoiceSettingsWrite"
+    },
+    {
       "method": "account/workspaceMessages/read",
       "response": {
         "module": "v2/GetWorkspaceMessagesResponse",
@@ -1549,8 +1629,8 @@
     {
       "method": "item/tool/call",
       "response": {
-        "module": "v2/DynamicToolCallResponse",
-        "name": "DynamicToolCallResponse"
+        "module": "v2/DynamicToolCallResult",
+        "name": "DynamicToolCallResult"
       },
       "variant": "DynamicToolCall"
     },
@@ -1569,14 +1649,6 @@
         "name": "AttestationGenerateResponse"
       },
       "variant": "AttestationGenerate"
-    },
-    {
-      "method": "currentTime/read",
-      "response": {
-        "module": "v2/CurrentTimeReadResponse",
-        "name": "CurrentTimeReadResponse"
-      },
-      "variant": "CurrentTimeRead"
     },
     {
       "method": "applyPatchApproval",

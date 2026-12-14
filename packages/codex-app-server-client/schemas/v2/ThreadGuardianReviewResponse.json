@@ -55,21 +55,18 @@
   },
   "properties": {
     "assessment": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ThreadGuardianAssessment"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Null when current policy or a remembered approval skips review."
+      "$ref": "#/definitions/ThreadGuardianAssessment"
     },
     "callId": {
       "type": "string"
+    },
+    "usedRootEvidence": {
+      "description": "True if Codex used the supplied root evidence.",
+      "type": "boolean"
     }
   },
   "required": [
+    "assessment",
     "callId"
   ],
   "title": "ThreadGuardianReviewResponse",

@@ -72,7 +72,7 @@ Before changing the Codex release pin or verifying a CFL snapshot, read
 The Woodpecker main-branch snapshot workflow publishes to Forgejo; it does not
 install or deploy Shio.
 
-- Build and publish native Codex in [`codex-build`](https://forgejo.n5.guion.io/LamplitIsles/codex-build). CFL pins and verifies its Linux x64 Forgejo Release and uses a private cache at startup.
+- Build and publish native Codex in [`codex-build`](https://code.sfang.space/LamplitIsles/codex-build). CFL pins its Linux x64 archive in Forgejo Generic Packages, uses the App package credentials for downloads and verifies its private cache before offline reuse.
 - Prepare published contracts with `pnpm --config.verify-deps-before-run=false source:prepare` before `pnpm install --frozen-lockfile`. Choose local checks and tests for the changed behavior; build before tests that consume static artifacts. The complete `pnpm check`, `pnpm build`, and `pnpm test` sequence is available when warranted and remains part of the established CI/release gates, not a mandatory local rerun for every edit.
 - Reuse relevant, attributable evidence. Do not repeat full suites, heavyweight builds, package smoke tests, or unchanged upstream tests after a passing run unless changed behavior, a failure, a concrete unresolved concern, an applicable release gate, or an explicit user request warrants it. For pin-only or documentation changes, use focused verification. Report interrupted or unrun checks accurately; a partial suite is not a full pass.
 - Run the Partner with `pnpm --filter @lamplitisles/partner start -- <config.toml>` and an existing device-auth login. The installed launcher uses the release pin regardless of checkout-only executable configuration.

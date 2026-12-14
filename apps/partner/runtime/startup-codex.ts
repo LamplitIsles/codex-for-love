@@ -5,20 +5,21 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { acquirePrivateFileLock } from './private-file-lock.ts';
-import { runFrontendCommand } from './startup-frontend.ts';
+import { packageToken, runFrontendCommand } from './startup-frontend.ts';
 
-const release = 'v0.170.0-cfl.1';
-const url = `https://forgejo.n5.guion.io/LamplitIsles/codex-build/releases/download/${release}/codex-linux-x64-musl.tar.gz`;
-const digest = 'f687ee0ccc12e0a4c4c45d974408936b47d970cd3276550eb0f44c71894f1397';
+const release = 'v0.177.4-cfl.1';
+const digest = '40e0c0a62478fd5d1d24a6fc5e22d09f78f1aa7af2f8685b3fb95e17fd3813f7';
 const files: Record<string, string> = {
-  'bin/codex-app-server': '7cccd29bf2a83c3e162fb78fc9404f893ec2d21d547bc341e882698a7af05427',
-  'bin/codex-code-mode-host': 'ffc1ad7023864bfc209c408887d6834a8f644201eff4432fb9558b7f1c40e9dc',
+  'bin/codex-app-server': '07d4ddb4d1c6d6ec44683140303bb4d5f62e11c651c8aa53f3c99a7605e15f90',
+  'bin/codex-code-mode-host': '474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052',
   'licenses/LICENSE': 'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc',
   'licenses/NOTICE': '9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915',
-  'provenance.json': '1670563b2239a4b1515deb615f3b574c08a67cad5e6cc510bd3a04bba40fa128',
+  'provenance.json': '4dd11846089284c535faef4590f7b974bbc2c0587926cf02db8fc2658ec255c8',
 };
-type Pin = { release: string; version: string; url: string; digest: string; files: Record<string, string> };
-const pin: Pin = { release, version: '0.170.0', url, digest, files };
+type Pin = { release: string; version: string; digest: string; files: Record<string, string> };
+const pin: Pin = { release, version: '0.177.4', digest, files };
+const downloadSeconds = 900;
+const processTimeoutMs = (downloadSeconds + 5) * 1000;
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 async function hashFile(path: string) {
   const hash = createHash('sha256');
@@ -70,8 +71,23 @@ async function extract(archive: Buffer, destination: string, expected: Pin) {
   if (!ended || data.subarray(offset).some(byte => byte !== 0) || seen.size !== Object.keys(expected.files).length) throw new Error('Incomplete or unexpected Codex archive content');
 }
 
+async function downloadPackage(url: string, archive: string, stage: string, npmrc?: string) {
+  const token = await packageToken(npmrc);
+  let status: string;
+  try {
+    status = await runFrontendCommand('curl', [
+      '--disable', '--config', '-', '--silent', '--show-error', '--proto', '=https',
+      '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '60',
+      '--max-time', String(downloadSeconds), '--max-filesize', '268435456', '--output', archive, '--write-out', '%{http_code}', url,
+    ], stage, stage, processTimeoutMs, `header = "Authorization: token ${token}"\n`);
+  } catch {
+    throw new Error('Codex package request failed. Check network and package access.');
+  }
+  if (status !== '200') throw new Error(`Codex package request returned HTTP ${/^\d{3}$/u.test(status) ? status : 'invalid status'}`);
+}
+
 /** Pin and download overrides are test seams; packaged startup uses the fixed release. */
-export async function prepareCodex(options: { cache?: string; pin?: Pin; download?: (url: string, archive: string, stage: string) => Promise<void> } = {}): Promise<string> {
+export async function prepareCodex(options: { cache?: string; pin?: Pin; npmrc?: string; download?: (url: string, archive: string, stage: string) => Promise<void> } = {}): Promise<string> {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error(`Unsupported Codex platform ${process.platform}-${process.arch}; only Linux x64 is available`);
   const selected = options.pin ?? pin;
   if (!/^v[0-9A-Za-z.-]+$/u.test(selected.release)) throw new Error('Invalid Codex release');
@@ -80,7 +96,12 @@ export async function prepareCodex(options: { cache?: string; pin?: Pin; downloa
   const cacheInfo = await lstat(cache);
   if (!cacheInfo.isDirectory() || (process.getuid && cacheInfo.uid !== process.getuid()) || (cacheInfo.mode & 0o077)) throw new Error('Codex cache must be a private directory owned by the current user');
   let lock: Awaited<ReturnType<typeof acquirePrivateFileLock>> = null;
-  for (let i = 0; i < 600 && !lock; i++) { lock = await acquirePrivateFileLock(join(cache, '.lock')); if (!lock) await new Promise(resolve => setTimeout(resolve, 100)); }
+  // A concurrent startup may hold this lock for the full download and extraction.
+  const deadline = performance.now() + processTimeoutMs + 60_000;
+  while (!lock && performance.now() < deadline) {
+    lock = await acquirePrivateFileLock(join(cache, '.lock'));
+    if (!lock) await new Promise(resolve => setTimeout(resolve, 500));
+  }
   if (!lock) throw new Error('Timed out waiting for Codex cache lock');
   const candidate = join(cache, selected.release);
   let stage: string | undefined;
@@ -88,8 +109,9 @@ export async function prepareCodex(options: { cache?: string; pin?: Pin; downloa
     try { await verify(candidate, selected); return candidate; } catch { /* Missing or corrupt cache is replaced only under the lock. */ }
     stage = await mkdtemp(join(cache, '.stage-'));
     const archive = join(stage, 'release.tar.gz');
-    if (options.download) await options.download(selected.url, archive, stage);
-    else await runFrontendCommand('curl', ['--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https', '--max-time', '180', '--max-filesize', '268435456', '--output', archive, selected.url], stage, stage, 185_000);
+    const url = `https://code.sfang.space/api/packages/LamplitIsles/generic/codex-build/${selected.release}/codex-linux-x64-musl.tar.gz`;
+    if (options.download) await options.download(url, archive, stage);
+    else await downloadPackage(url, archive, stage, options.npmrc);
     const info = await lstat(archive);
     if (!info.isFile() || info.size > 268435456) throw new Error('Codex archive exceeds size limit');
     const built = join(stage, 'candidate'); await mkdir(built, { mode: 0o700 });

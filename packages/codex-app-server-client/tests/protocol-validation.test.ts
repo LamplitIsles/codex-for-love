@@ -312,13 +312,19 @@ describe("generated protocol runtime validation", () => {
         validator.assertServerNotification({ method, params: { threadId: "thread-1" } }),
       ).toThrow(AppServerProtocolValidationError);
     }
+    validator.assertServerResponse("item/tool/call", { contentItems: [], success: true });
+    validator.assertServerResponse("item/tool/call", { structuredContent: { ok: true }, success: true });
+    validator.assertServerResponse("item/tool/call", { errorMessage: "failed", success: false });
+    expect(() => validator.assertServerResponse("item/tool/call", {
+      contentItems: [], structuredContent: {}, success: true,
+    })).toThrow(AppServerProtocolValidationError);
     expect(protocolValidationMetadata).toMatchObject({
       defaultMode: "strict",
       validatedClientNotifications: 1,
-      validatedClientRequests: 187,
-      validatedClientResponses: 184,
-      validatedServerNotifications: 88,
-      validatedServerRequests: 11,
+      validatedClientRequests: 197,
+      validatedClientResponses: 194,
+      validatedServerNotifications: 90,
+      validatedServerRequests: 10,
       unavailableResponseSchemas: [
         "getAuthStatus",
         "getConversationSummary",
@@ -453,7 +459,7 @@ describe("generated protocol runtime validation", () => {
 
     try {
       await client.connect();
-      server.request("invalid-params", "currentTime/read", {});
+      server.request("invalid-params", "item/tool/call", {});
       await vi.waitFor(() =>
         expect(server.messages.find((message) => message.id === "invalid-params")).toMatchObject({
           error: { code: -32602 },
@@ -461,7 +467,10 @@ describe("generated protocol runtime validation", () => {
       );
       expect(handled).toBe(0);
 
-      server.request("invalid-result", "currentTime/read", { threadId: "thread-1" });
+      server.request("invalid-result", "item/tool/call", {
+        threadId: "thread-1", turnId: "turn-1", callId: "call-1",
+        namespace: null, tool: "lookup", arguments: {},
+      });
       await vi.waitFor(() =>
         expect(server.messages.find((message) => message.id === "invalid-result")).toMatchObject({
           error: { code: -32603 },

@@ -51,7 +51,7 @@ CFL 对 Codex 行为唯一的改动就是上下文压缩，是一个约 60 行�
 
 ## 快速开始
 
-CLI 支持 **Linux x64 和 macOS Apple Silicon**，包含版本匹配的独立 Codex app-server 与 code-mode host。使用前需要 Node 24，以及已经登录的官方 Codex 命令行工具。当前源码的 launcher 会在启动前核对实际安装的 native 包版本是否等于主包的精确 pin。app-server 的版本契约由 CFL 维护，TOML 用于配置模型和运行选项。当前源码为两个平台都固定使用 Codex 0.159.1 native 包。
+CLI 仅支持 **Linux x64**，需要 Node 24、`curl` 和已登录的官方 Codex 账号。首次启动从 Forgejo Generic Packages 下载匹配的 app-server 和 code-mode host，复用 App 的 npm 用户配置读取 `code.sfang.space` 包凭据。完整性检查通过后可离线复用 Codex 缓存。要完全离线启动，还需选择已缓存的 App 完整提交号。
 
 ### 1. 确认 Codex 已登录
 
@@ -61,8 +61,10 @@ codex login status
 
 ### 2. 安装 CFL
 
+先按[运维指南](docs/operator-guide.md#forgejo-snapshots)获取并验证 Forgejo 快照，再安装下载的文件。
+
 ```bash
-npm install -g @lamplitisles/codex-for-love
+npm install -g --ignore-scripts --registry=https://registry.npmjs.org/ /path/to/verified-cfl-snapshot.tgz
 ```
 
 ### 3. 创建一位陪伴型智能体
@@ -77,10 +79,10 @@ codex-for-love serve /path/to/partner.toml
 
 CFL 会监听 `127.0.0.1`，并打印本地访问地址。开始一段新对话时，请使用新的工作区。
 
-模型和 Fast 直接在设置中保存，无需重启；默认型号为 `gpt-6.1-sol`，
-Fast 默认开启。三个固定型号为 `gpt-6.1-sol`、`gpt-5.6-sol`、
-`gpt-6.1-terra`。工作区 `.lamplit/model-preference.json` 原子保存型号和
-Fast，后续各来源的新回合及重启恢复沿用选择，保留同一线程和历史。
+设置会将模型、推理强度和 Fast 一起保存到工作区的 `.lamplit/model-preference.json`。
+没有偏好文件时，新建和恢复的会话都使用 `gpt-6.3-astra`，开启 Fast，并用 `medium` 覆盖原生推理强度。
+已有偏好会保留。已保存的推理强度为空或缺失时沿用 Codex 设置，手动清除后也会恢复原生设置。
+模型列表只展示 Codex 已提供的受支持选项。切换后在同一会话的后续回合生效，无需重启。
 Fast 开启请求原生 `priority`，关闭请求 `default`；不改变当前回合或思考强度。
 实际优先服务取决于模型支持和账号权限，保存成功不代表已获服务或延迟保证。
 启动时原生返回的服务等级不符会明确报错。空闲时切换型号后，原生可能省略

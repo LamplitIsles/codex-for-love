@@ -56,7 +56,7 @@ function threadRecord(cwd, model) {
   const timestamp = nowSeconds();
   return {
     id: state.threadId,
-    cliVersion: '0.170.0',
+    cliVersion: '0.177.4',
     createdAt: timestamp,
     updatedAt: timestamp,
     recencyAt: null,
@@ -429,19 +429,19 @@ async function handle(request) {
   const p = request.params ?? {};
   switch (request.method) {
     case 'initialize': {
-      const response = { userAgent: `fixture/${process.env.FAKE_SERVER_VERSION ?? '0.170.0'}`, codexHome: root, platformFamily: 'unix', platformOs: 'linux' };
+      const response = { userAgent: `fixture/${process.env.FAKE_SERVER_VERSION ?? '0.177.4'}`, codexHome: root, platformFamily: 'unix', platformOs: 'linux' };
       if (process.env.FAKE_EXIT_AFTER_INITIALIZE === 'true') setTimeout(() => process.exit(42), 0);
       return response;
     }
     case 'initialized': return undefined;
     case 'model/list': {
       if (control().modelListError) rpcError(-32603, 'fixture catalog unavailable');
-      const ids = ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.1-terra'];
-      const names = ['GPT-6.2-Sol', 'GPT-6.1-Sol', 'GPT-5.6-Sol', 'GPT-6.1 Terra'];
+      const ids = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.1-terra'];
+      const names = ['GPT-6.3-Astra', 'GPT-6.2-Sol', 'GPT-6.1-Sol', 'GPT-5.6-Sol', 'GPT-6.1 Terra'];
       const models = ids.map((id, index) => ({ id, model: id, upgrade: null, upgradeInfo: null, availabilityNux: null, displayName: names[index], description: '', hidden: false,
-        supportedReasoningEfforts: (index === 3 ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']).map(reasoningEffort => ({ reasoningEffort, description: '' })),
-        defaultReasoningEffort: index === 0 ? 'low' : 'medium', inputModalities: ['text'], supportsPersonality: false, multiAgentVersion: null,
-        additionalSpeedTiers: [], serviceTiers: [], defaultServiceTier: null, availableAccessPrograms: null, isDefault: index === 1 })).filter(model => !process.env.FAKE_MODEL_IDS || process.env.FAKE_MODEL_IDS.split(',').includes(model.id));
+        supportedReasoningEfforts: (id === 'gpt-6.1-terra' ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']).map(reasoningEffort => ({ reasoningEffort, description: '' })),
+        defaultReasoningEffort: index < 2 ? 'low' : 'medium', inputModalities: ['text'], supportsPersonality: false, multiAgentVersion: null,
+        additionalSpeedTiers: [], serviceTiers: [], defaultServiceTier: null, availableAccessPrograms: null, isDefault: id === 'gpt-6.1-sol' })).filter(model => !process.env.FAKE_MODEL_IDS || process.env.FAKE_MODEL_IDS.split(',').includes(model.id));
       const offset = Number(p.cursor ?? 0);
       return { data: models.slice(offset, offset + 2), nextCursor: offset + 2 < models.length ? String(offset + 2) : null };
     }
@@ -568,7 +568,7 @@ async function handle(request) {
       if (state.active) rpcError(-32600, 'cannot start a turn while another turn is active');
       if (p.serviceTierForTurn === 'priority' && state.fastModeEnabled === false) rpcError(-32600, 'fixture FastMode gate disabled');
       state.turnTiers = [...(state.turnTiers ?? []), { threadId: p.threadId, serviceTier: p.serviceTierForTurn ?? p.serviceTier ?? state.serviceTier ?? 'default' }];
-      state.effectiveEffort = p.effort ?? state.effectiveEffort ?? process.env.FAKE_BASELINE_EFFORT ?? (p.model === 'gpt-6.2-sol' ? 'low' : 'medium');
+      state.effectiveEffort = p.effort ?? state.effectiveEffort ?? process.env.FAKE_BASELINE_EFFORT ?? (['gpt-6.3-astra', 'gpt-6.2-sol'].includes(p.model) ? 'low' : 'medium');
       state.turnEfforts = [...(state.turnEfforts ?? []), state.effectiveEffort];
       const turn = startTurn(p.input, p.clientUserMessageId);
       while (control().holdStartResponse) await new Promise(resolve => setTimeout(resolve, 15));

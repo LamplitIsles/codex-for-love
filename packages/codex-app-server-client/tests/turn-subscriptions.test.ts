@@ -10,7 +10,7 @@ const tokens = { inputTokens: 2, cachedInputTokens: 0, outputTokens: 3, reasonin
 const usage: Notification = { method: "thread/tokenUsage/updated", params: { ...scope,
   tokenUsage: { last: tokens, total: tokens, modelContextWindow: null } } };
 const completion: Extract<Notification, { method: "turn/completed" }> = { method: "turn/completed", params: { threadId: scope.threadId,
-  turn: { id: scope.turnId, rootTurnId: null, status: "completed", items: [], itemsView: "full", error: null,
+  turn: { id: scope.turnId, rootTurnId: null, clientTurnId: null, status: "completed", items: [], itemsView: "full", error: null,
     startedAt: 1, completedAt: 2, durationMs: 1_000 } } };
 const delta: Notification = { method: "item/agentMessage/delta", params: { ...scope, itemId: "reply", delta: "token" } };
 const states = (router: TurnEventRouter): Map<string, { early: unknown[]; items: Map<string, unknown> }> => Reflect.get(router, "states");

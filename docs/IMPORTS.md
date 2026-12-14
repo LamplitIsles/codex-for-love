@@ -91,7 +91,7 @@ removed. Previously imported native history and historical media remain usable.
 
 ## External official runtime
 
-The Partner starts its own Codex app-server `0.170.0` and connects over Unix
+The Partner starts its own Codex app-server `0.177.4` and connects over Unix
 WebSocket using `@jaminzhou/codex-app-server-client` pinned to immutable source revision
 `f265d43fcf5d9611b81a8bb490ba37190bcd443e` of
 `lamplitisles/codex-app-server-client`. The SDK supplies typed protocol
@@ -109,13 +109,15 @@ copied into this repository.
 
 CFL keeps this SDK source in `packages/codex-app-server-client` and regenerates
 its strict protocol bindings and JSON schemas with the official Codex CLI
-`0.170.0` from `rust-v0.170.0`, commit
-`29eb79e9866b3262a777fdf8195c1b9e63684c91`. The SDK is independently authored
+`0.177.4` from `rust-v0.177.4`, commit
+`50c90d2e9294930c2a5ee77eb106498f1e2a096e`. The SDK is independently authored
 by JaminZhou under the MIT License; generated Codex artifacts are Apache-2.0.
 License copies are in
 [`licenses/jaminzhou-codex-app-server-client-MIT.txt`](../licenses/jaminzhou-codex-app-server-client-MIT.txt)
 and [`licenses/openai-codex-generated-Apache-2.0.txt`](../licenses/openai-codex-generated-Apache-2.0.txt).
-Its WebSocket close fix remains local to CFL.
+Its WebSocket close fix and the schema mapping for dynamic tool replies remain
+local to CFL. The upstream `v2/DynamicToolCallResult` TypeScript union uses the
+base bundle's `DynamicToolCallResponse` definition.
 
 The release bundle also includes the license notices of the SDK's bundled
 `ajv` and `ws` dependencies and their runtime dependencies.
@@ -143,17 +145,17 @@ removed with that runtime.
 
 ## Native release artifact
 
-CFL pins the `codex-build` Forgejo Release `v0.170.0-cfl.1` Linux x64 musl
+CFL pins the `codex-build` Forgejo Generic Package `v0.177.4-cfl.1` Linux x64 musl
 archive at
-`https://forgejo.n5.guion.io/LamplitIsles/codex-build/releases/download/v0.170.0-cfl.1/codex-linux-x64-musl.tar.gz`,
-SHA-256 `f687ee0ccc12e0a4c4c45d974408936b47d970cd3276550eb0f44c71894f1397`.
-Its `provenance.json` records upstream `rust-v0.170.0` commit
-`29eb79e9866b3262a777fdf8195c1b9e63684c91`, fork reference
-`44a0a03a4658f7c5c0b2b50dd61bbac8fe263f28`, patch SHA-256
-`9f2388e80d1b348a12754db7d34c15c97b358d7986c3f24dd63a6e7a98955687`,
-and build revision `fa667e715ab6810fb9c63957ff5b1092c94aa867`; the
+`https://code.sfang.space/api/packages/LamplitIsles/generic/codex-build/v0.177.4-cfl.1/codex-linux-x64-musl.tar.gz`,
+SHA-256 `40e0c0a62478fd5d1d24a6fc5e22d09f78f1aa7af2f8685b3fb95e17fd3813f7`.
+Its `provenance.json` records upstream `rust-v0.177.4` commit
+`50c90d2e9294930c2a5ee77eb106498f1e2a096e`, archive SHA-256
+`0c71bd9178da8c80ff6a5bd020ff599b505fb78b9a8e5e866f2f557588417192`, patch SHA-256
+`5f79ed1bdfa3da20d63155de454291a19f497306945f94d5f7fa13a14fe355b7`,
+and build revision `8ec84f10d8666e04c11ded8bf2d4e8ab70b80a0a`; the
 producer marks that build revision unverified. The archive includes its Apache
-license and notice and the official 0.170.0 code-mode helper. CFL checks the
+license and notice and the official 0.177.4 code-mode helper. CFL checks the
 archive digest and every cached file before executing it.
 
 ## Desktop installation and mobile keyboard reference

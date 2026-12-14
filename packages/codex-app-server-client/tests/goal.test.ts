@@ -290,6 +290,7 @@ function threadSnapshot(): Thread {
     id: THREAD_ID,
     extra: null,
     sessionId: "session-goal",
+    daybreakProgramPropagationEnrolled: null,
     forkedFromId: null,
     parentThreadId: null,
     attachedToThreadId: null,
@@ -324,6 +325,7 @@ function turn(
   return {
     id,
     rootTurnId: null,
+    clientTurnId: null,
     status,
     items: [],
     itemsView: "full",

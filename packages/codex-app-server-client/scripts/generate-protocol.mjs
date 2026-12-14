@@ -455,10 +455,7 @@ function generateMethodMap(generatedTypes, outputPath, metadata) {
     'export type AppServerParams<M extends AppServerMethod> = AppServerRequest<M>["params"];',
     "",
     "export const appServerResponseSchemaRefs = {",
-    ...metadata.methods.map(
-      (entry) =>
-        `  ${JSON.stringify(entry.method)}: { bundle: ${JSON.stringify(schemaBundle(entry.response.module))}, definition: ${JSON.stringify(entry.response.name)} },`,
-    ),
+    ...metadata.methods.map(responseSchemaLine),
     "} as const;",
     "",
   ];
@@ -513,10 +510,7 @@ function generateServerRequestMap(generatedTypes, outputPath, metadata) {
     ") => ServerRequestResponseMap[M] | Promise<ServerRequestResponseMap[M]>;",
     "",
     "export const serverRequestResponseSchemaRefs = {",
-    ...metadata.serverRequests.map(
-      (entry) =>
-        `  ${JSON.stringify(entry.method)}: { bundle: ${JSON.stringify(schemaBundle(entry.response.module))}, definition: ${JSON.stringify(entry.response.name)} },`,
-    ),
+    ...metadata.serverRequests.map(responseSchemaLine),
     "} as const;",
     "",
   ];
@@ -598,8 +592,8 @@ function generateRuntimeValidationSchemas(generatedSchemas, metadata) {
   ];
 
   for (const entry of allResponses) {
-    const bundle = schemaBundle(entry.response.module);
-    if (Object.hasOwn(bundles[bundle].definitions ?? {}, entry.response.name)) continue;
+    const { bundle, definition } = responseSchema(entry.response);
+    if (Object.hasOwn(bundles[bundle].definitions ?? {}, definition)) continue;
     const standalone = readStandaloneSchema(generatedSchemas, entry.response.name);
     if (standalone) extras[entry.response.name] = standalone;
     else if (entry.owner === "client") unavailableClientResponses.push(entry.method);
@@ -715,6 +709,15 @@ function assertMethodSetsMatch(label, generatedMethods, metadataMethods) {
   }
 }
 
-function schemaBundle(modulePath) {
-  return modulePath.startsWith("v2/") ? "v2" : "base";
+function responseSchemaLine({ method, response }) {
+  const { bundle, definition } = responseSchema(response);
+  return `  ${JSON.stringify(method)}: { bundle: ${JSON.stringify(bundle)}, definition: ${JSON.stringify(definition)} },`;
+}
+
+function responseSchema({ module, name }) {
+  // Upstream exports the v2 result union under this name in the base JSON bundle.
+  if (module === "v2/DynamicToolCallResult") {
+    return { bundle: "base", definition: "DynamicToolCallResponse" };
+  }
+  return { bundle: module.startsWith("v2/") ? "v2" : "base", definition: name };
 }

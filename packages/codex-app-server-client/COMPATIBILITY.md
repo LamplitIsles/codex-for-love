@@ -1,9 +1,9 @@
 # Compatibility and upgrades
 
-**CFL's local copy of client `0.2.1` uses generated Codex 0.170.0
+**CFL's local copy of client `0.2.1` uses generated Codex 0.177.4
 bindings and validation schemas.** This is a local modification, not an SDK npm
 release. The coverage table below records historical SDK release evidence;
-CFL's separate 0.170.0 native integration is documented in its task evidence.
+CFL's separate 0.177.4 native integration is documented in its task evidence.
 
 The public [app-server protocol](https://learn.chatgpt.com/docs/app-server) evolves, and its generated
 experimental fields are version-sensitive. Keep both the client and your lockfile pinned. Neither
@@ -18,7 +18,7 @@ raw method coverage nor a successful basic smoke means all workflows work on an 
 | Official example workflows, groups 01–14 | Client `0.2.1`, bundled `0.154.0` | Real-runtime local-provider suite; [mapping and boundaries](./docs/official-examples.md), not model-quality acceptance |
 | Official login/account example, group 15 | Client `0.2.1` | Strict client + scripted RPC fixture; not real OAuth or successful sign-in |
 | ExternalMessage, group 16, and independent joined-turn consumers | Client `0.2.1`, bundled `0.154.0` | Real-runtime tool authority, restart/resume, active join, structured content and truncation; deterministic subscription races |
-| `modelProvider/capabilities/read` response shape | Native `0.170.0` | Strict validator requires `imageGeneration` and `webSearch`; the current schema has no `namespaceTools` field |
+| `modelProvider/capabilities/read` response shape | Native `0.177.4` | Strict validator requires `imageGeneration` and `webSearch`; the current schema has no `namespaceTools` field |
 | Packed ESM, declarations, schemas, and bundled binary | Node.js 18 on Linux, macOS, Windows | Installed-package CI; not every OS/architecture pairing |
 | Published `0.1.0-preview.0` archive without consumer build scripts | npm and pnpm 11 consumers | Historical exact-archive verification; not evidence for new candidate bytes |
 | Live account entitlement, model quality, every protocol workflow | Not established by these tests | Requires separate application-specific acceptance |
@@ -56,7 +56,7 @@ Desktop functionality.
 
 | Reference | Pinned baseline | How it is used |
 | --- | --- | --- |
-| Public Codex CLI | `codex-cli 0.154.0` / `rust-v0.154.0` | Runtime binary and public app-server behavior |
+| Public Codex CLI | `codex-cli 0.177.4` / `rust-v0.177.4` | Runtime binary and public app-server behavior |
 | Generated app-server TypeScript | Generated from the pinned CLI | Request, response, notification, and server-request types |
 | Generated JSON Schema | Generated from the pinned CLI | Shipped schema artifacts and drift checks |
 | Official Python SDK | Public source at the same Codex tag | Lifecycle, routing, error, and high-level behavior reference |
@@ -98,27 +98,24 @@ transport. For production local rich clients, prefer stdio or the Unix control s
 | Backpressure error classification | Complete for the documented ingress error | `-32001` `Server overloaded; retry later.` maps to `AppServerBusyError` |
 | Overload retry helper | Complete and opt-in | Exponential backoff with jitter; only overload-classified failures retry |
 | Experimental protocol | Generated and available | Enabled by the default initialize capability; it remains version-sensitive |
-| Runtime protocol validation | Complete for every generated request/notification/server-request shape and 159 of 162 client responses | Strict by default, including Rust signed/unsigned integer widths; three deprecated response types have no upstream JSON Schema |
+| Runtime protocol validation | Complete for every generated request/notification/server-request shape and 194 of 197 client responses | Strict by default, including Rust signed/unsigned integer widths; three deprecated response types have no upstream JSON Schema |
 
 Unknown method names bypass known-method Schema validation and remain available through generic
 handlers and raw requests. This is intentional forward compatibility, not a claim that an unknown
 shape has been verified. `protocolValidation: "off"` is available for deliberate version-skew
 experiments.
 
-Provider-capabilities validation uses the existing generated compatibility override to accept
-responses without `namespaceTools`, while checking it as a boolean when present. Public types
-expose `namespaceTools?: boolean`; callers must handle absence. The raw CLI schemas remain at
-the pinned baseline, with effective runtime allowances recorded separately; see the exact
-[source provenance](./SOURCES.md). No capability value is fabricated.
+The generated provider-capabilities response requires `imageGeneration` and
+`webSearch`. The CLI omits the historical `namespaceTools` field. See
+[source provenance](./SOURCES.md).
 
 ## Cross-version verification
 
-The scheduled compatibility smoke covers every exact stable release in
-`compatibility-matrix.json`, currently `0.150.1`, `0.152.1`, `0.153.4`, and the pinned `0.154.0`. On the minimum
-supported Node.js 18 runtime it installs each CLI in isolation, starts its real stdio app-server with plugins
-disabled, uses strict current-Schema validation, and exercises initialization, model and thread
-listing, thread creation/read, and thread-goal access without calling a model service. The matrix is an
-explicit verified window, not a compatibility claim for arbitrary older or preview releases.
+The SDK compatibility smoke reads `compatibility-matrix.json`, which ends at
+the pinned CLI. It exercises initialization, model and thread listing, thread
+creation/read and thread-goal access against isolated app-servers without
+calling a model service. The matrix lists test targets. The coverage table
+above identifies historical evidence separately from CFL's native checks.
 
 Regular CI also packs and installs this client on Linux, macOS, and Windows, then initializes the
 platform-specific bundled Codex app-server on Node.js 18. This checks the three operating-system

@@ -14,7 +14,7 @@ const sha = /^[a-f0-9]{40}$/u;
 const forgejo = 'https://code.sfang.space';
 const packageApi = `${forgejo}/api/v1/packages/LamplitIsles`;
 
-async function packageToken(path: string): Promise<string> {
+export async function packageToken(path = process.env.npm_config_userconfig ?? process.env.NPM_CONFIG_USERCONFIG ?? join(homedir(), '.npmrc')): Promise<string> {
   let text: string;
   try { text = await readFile(path, 'utf8'); }
   catch { throw new Error('Cannot read the configured npm user credentials for App packages'); }
@@ -179,7 +179,7 @@ export async function prepareFrontend(selector: string, runtimeUrl: string, opti
     let token: string | undefined;
     const request = async (url: string, output: string, download = false) => {
       checkInterrupted();
-      token ??= await packageToken(options.npmrc ?? process.env.npm_config_userconfig ?? process.env.NPM_CONFIG_USERCONFIG ?? join(homedir(), '.npmrc'));
+      token ??= await packageToken(options.npmrc);
       checkInterrupted();
       let status: string;
       try {

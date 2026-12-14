@@ -6,12 +6,11 @@ import type { FileChangeRequestApprovalResponse as Response1 } from "./protocol/
 import type { ToolRequestUserInputResponse as Response2 } from "./protocol/v2/ToolRequestUserInputResponse";
 import type { McpServerElicitationRequestResponse as Response3 } from "./protocol/v2/McpServerElicitationRequestResponse";
 import type { PermissionsRequestApprovalResponse as Response4 } from "./protocol/v2/PermissionsRequestApprovalResponse";
-import type { DynamicToolCallResponse as Response5 } from "./protocol/v2/DynamicToolCallResponse";
+import type { DynamicToolCallResult as Response5 } from "./protocol/v2/DynamicToolCallResult";
 import type { ChatgptAuthTokensRefreshResponse as Response6 } from "./protocol/v2/ChatgptAuthTokensRefreshResponse";
 import type { AttestationGenerateResponse as Response7 } from "./protocol/v2/AttestationGenerateResponse";
-import type { CurrentTimeReadResponse as Response8 } from "./protocol/v2/CurrentTimeReadResponse";
-import type { ApplyPatchApprovalResponse as Response9 } from "./protocol/ApplyPatchApprovalResponse";
-import type { ExecCommandApprovalResponse as Response10 } from "./protocol/ExecCommandApprovalResponse";
+import type { ApplyPatchApprovalResponse as Response8 } from "./protocol/ApplyPatchApprovalResponse";
+import type { ExecCommandApprovalResponse as Response9 } from "./protocol/ExecCommandApprovalResponse";
 
 export interface ServerRequestResponseMap {
   "item/commandExecution/requestApproval": Response0;
@@ -22,9 +21,8 @@ export interface ServerRequestResponseMap {
   "item/tool/call": Response5;
   "account/chatgptAuthTokens/refresh": Response6;
   "attestation/generate": Response7;
-  "currentTime/read": Response8;
-  "applyPatchApproval": Response9;
-  "execCommandApproval": Response10;
+  "applyPatchApproval": Response8;
+  "execCommandApproval": Response9;
 }
 
 export type ServerRequestMethod = keyof ServerRequestResponseMap;
@@ -43,10 +41,9 @@ export const serverRequestResponseSchemaRefs = {
   "item/tool/requestUserInput": { bundle: "v2", definition: "ToolRequestUserInputResponse" },
   "mcpServer/elicitation/request": { bundle: "v2", definition: "McpServerElicitationRequestResponse" },
   "item/permissions/requestApproval": { bundle: "v2", definition: "PermissionsRequestApprovalResponse" },
-  "item/tool/call": { bundle: "v2", definition: "DynamicToolCallResponse" },
+  "item/tool/call": { bundle: "base", definition: "DynamicToolCallResponse" },
   "account/chatgptAuthTokens/refresh": { bundle: "v2", definition: "ChatgptAuthTokensRefreshResponse" },
   "attestation/generate": { bundle: "v2", definition: "AttestationGenerateResponse" },
-  "currentTime/read": { bundle: "v2", definition: "CurrentTimeReadResponse" },
   "applyPatchApproval": { bundle: "base", definition: "ApplyPatchApprovalResponse" },
   "execCommandApproval": { bundle: "base", definition: "ExecCommandApprovalResponse" },
 } as const;

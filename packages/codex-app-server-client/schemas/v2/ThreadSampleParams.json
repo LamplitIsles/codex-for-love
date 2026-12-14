@@ -41,6 +41,13 @@
         "null"
       ]
     },
+    "model": {
+      "description": "Override the model for this sample. Omit or pass `null` to inherit the source thread's model.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "prompt": {
       "type": "string"
     },
@@ -53,6 +60,10 @@
         "object",
         "null"
       ]
+    },
+    "stream": {
+      "description": "Send provisional assistant text via `thread/sample/textDelta` before the RPC completes.",
+      "type": "boolean"
     },
     "threadId": {
       "type": "string"

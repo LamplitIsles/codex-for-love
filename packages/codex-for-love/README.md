@@ -1,12 +1,21 @@
 # Codex for Love
 
 This standalone runtime supports Linux x64, requires Node 24 and `curl`, and
-selects Codex 0.170.0 from an exact Forgejo release. The first start downloads
-and verifies the archive; verified cached files support offline startup. Protect
+selects Codex 0.177.4 from Forgejo Generic Packages. The first download uses the
+same package read credential as the App. Configure the service account's
+`~/.npmrc` or `npm_config_userconfig` with a token for
+`//code.sfang.space/api/packages/LamplitIsles/npm/`. The launcher refuses
+redirects and verifies the archive and every file. A verified Codex cache
+requires no credential or network. Protect
 `$XDG_CACHE_HOME/lamplitisles/codex-for-love/codex` (or the equivalent under
 `~/.cache`) as private service-account state. A corrupt cache is replaced only
 after a successful verified download. Public npm releases are paused; obtain a
 reviewed CFL snapshot from the Forgejo registry. `codex.version` is unsupported.
+
+Without a workspace `.lamplit/model-preference.json`, new and resumed threads
+use `gpt-6.3-astra` with medium effort and Fast enabled. Settings preserve saved
+preferences. Clearing the effort or loading an existing file without one uses
+the configured Codex baseline or the model default.
 
 The installed `vendor/ecosystem-mcp.example.toml` is an optional, static
 example for adding FlickNote and Guion Web after CFL has created its minimal

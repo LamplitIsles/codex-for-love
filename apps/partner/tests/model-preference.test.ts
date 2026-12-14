@@ -14,10 +14,10 @@ import { Store } from '../runtime/store.ts';
 import { partnerPaths } from '../runtime/storage-paths.ts';
 import { nativeSyncReader } from './native-sync-reader-fixture.ts';
 
-const sol = 'gpt-6.1-sol', terra = 'gpt-6.1-terra';
+const astra = 'gpt-6.3-astra', sol = 'gpt-6.1-sol', terra = 'gpt-6.1-terra';
 const allowed = async () => true;
 const commit = () => true;
-const selection = (model = sol, expectedModel = sol, sessionId = 'thread-fake', fast = true, expectedFast = true) => ({ sessionId, expectedModel, expectedFast, model, fast });
+const selection = (model = astra, expectedModel = astra, sessionId = 'thread-fake', fast = true, expectedFast = true) => ({ sessionId, expectedModel, expectedFast, model, fast });
 const code = (value: string) => (error: unknown) => (error as { code?: string }).code === value;
 
 test('strict authenticated same-origin API returns confirmed snapshots and native catalog without turn mutation', async () => {
@@ -36,10 +36,16 @@ test('strict authenticated same-origin API returns confirmed snapshots and nativ
     assert.equal((await request('POST', selection(), { 'sec-fetch-site': 'cross-site' })).status, 403);
     const initial = await request(); assert.equal(initial.headers.get('cache-control'), 'no-store');
     const snapshot = await initial.json() as Awaited<ReturnType<typeof partner.models>>;
-    assert.equal(snapshot.currentModel, sol); assert.equal(snapshot.reasoningEffort, null);
-    assert.deepEqual(snapshot.availableModels.map(model => model.id), ['gpt-6.2-sol', sol, 'gpt-5.6-sol', terra]);
-    assert.equal(snapshot.availableModels[0]!.name, 'GPT-6.2-Sol');
+    assert.equal(snapshot.currentModel, astra); assert.equal(snapshot.reasoningEffort, 'medium');
+    assert.deepEqual(snapshot.availableModels.map(model => model.id), [astra, 'gpt-6.2-sol', sol, 'gpt-5.6-sol', terra]);
+    assert.equal(snapshot.availableModels[0]!.name, 'GPT-6.3-Astra');
     assert.deepEqual(snapshot.availableModels[0]!.reasoningEfforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.equal(snapshot.fast, true);
+    for (const [expectedReasoningEffort, reasoningEffort] of [['medium', null], [null, 'medium']]) {
+      const response = await request('POST', { ...selection(), expectedReasoningEffort, reasoningEffort });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ...snapshot, reasoningEffort });
+    }
     assert.equal((await request('DELETE')).status, 405);
     for (const patch of [{ extra: true }, { fast: 'true' }, { expectedFast: null }, { fast: undefined }, { expectedFast: undefined }, { model: '' }, { expectedModel: ' x ' }, { sessionId: 'x'.repeat(301) }, { model: 'x\ny' }, { model: 'x'.repeat(201) }, { model: null }]) {
       const response = await request('POST', { ...selection(), ...patch });
@@ -47,11 +53,11 @@ test('strict authenticated same-origin API returns confirmed snapshots and nativ
     }
     const unsupported = await request('POST', selection('arbitrary-model'));
     assert.equal(unsupported.status, 400); assert.equal((await unsupported.json()).error.code, 'invalid_model');
-    for (const input of [selection(sol, 'outdated'), selection(sol, sol, 'wrong-thread'), selection(sol, sol, 'thread-fake', true, false)]) {
+    for (const input of [selection(astra, 'outdated'), selection(astra, astra, 'wrong-thread'), selection(astra, astra, 'thread-fake', true, false)]) {
       const response = await request('POST', input); assert.equal(response.status, 409); assert.equal((await response.json()).error.code, 'stale_model');
     }
     assert.equal((await request('POST', selection(), { 'content-type': 'text/plain' })).status, 400);
-    for (const model of [sol, 'gpt-5.6-sol', terra]) {
+    for (const model of [sol, astra, 'gpt-5.6-sol', terra]) {
       const before = await partner.models();
       const response = await request('POST', selection(model, before.currentModel));
       assert.equal(response.status, 200); assert.deepEqual(await response.json(), { ...before, currentModel: model });
@@ -74,7 +80,7 @@ test('model and Fast persist on explicit native turns and same-thread resume', a
   let reader: Awaited<ReturnType<typeof nativeSyncReader>> | undefined;
   await eventually(async () => !(await partner.models()).busy);
   try {
-    await partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit);
+    await partner.selectModel(selection(terra, astra, 'thread-fake', false), allowed, commit);
     const id = crypto.randomUUID(); await partner.submit(id, 'first selected model');
     await eventually(async () => (await partner.snapshot()).results.some(r => r.sourceIds.includes(id) && r.answers.length > 0));
     const before = await partner.snapshot();
@@ -109,22 +115,22 @@ test('busy turn, pending human admission, compaction, stale concurrent selection
     await assert.rejects(partner.selectModel(selection(), allowed, commit), code('model_busy'));
     await f.holdProvider(false);
     await eventually(async () => !(await partner.models()).busy);
-    const results = await Promise.allSettled([partner.selectModel(selection(sol, sol, 'thread-fake', false), allowed, commit), partner.selectModel(selection(terra), allowed, commit)]);
+    const results = await Promise.allSettled([partner.selectModel(selection(astra, astra, 'thread-fake', false), allowed, commit), partner.selectModel(selection(terra), allowed, commit)]);
     assert.equal(results[0].status, 'fulfilled'); assert.equal(results[1].status, 'rejected');
     if (results[1].status === 'rejected') assert.equal(results[1].reason.code, 'stale_model');
-    await partner.selectModel(selection(sol, sol, 'thread-fake', true, false), allowed, commit);
-    await assert.rejects(partner.selectModel(selection(terra, sol), allowed, () => false), code('unauthorized'));
+    await partner.selectModel(selection(astra, astra, 'thread-fake', true, false), allowed, commit);
+    await assert.rejects(partner.selectModel(selection(terra, astra), allowed, () => false), code('unauthorized'));
     let release!: () => void;
-    const waiting = partner.selectModel(selection(terra, sol), async () => { await new Promise<void>(r => { release = r; }); return true; }, commit);
+    const waiting = partner.selectModel(selection(terra, astra), async () => { await new Promise<void>(r => { release = r; }); return true; }, commit);
     await eventually(async () => !!release);
     const during = partner.submit(crypto.randomUUID(), 'arrived during authorization');
     release(); await assert.rejects(waiting, code('model_busy')); await during;
     await eventually(async () => !(await partner.models()).busy);
     await f.holdCompaction(true, true);
     const compact = partner.compact();
-    await assert.rejects(partner.selectModel(selection(terra, sol), allowed, commit), code('model_busy'));
+    await assert.rejects(partner.selectModel(selection(terra, astra), allowed, commit), code('model_busy'));
     await f.holdCompaction(false); await compact;
-    assert.equal((await partner.models()).currentModel, sol);
+    assert.equal((await partner.models()).currentModel, astra);
   } finally { await f.holdCompaction(false); await f.close(); }
 });
 
@@ -138,11 +144,11 @@ test('pending durable external input blocks preference even when native executio
   try {
     assert.equal((await partner.models()).busy, true);
     await assert.rejects(partner.selectModel(selection(), allowed, commit), code('model_busy'));
-    assert.equal((await partner.models()).currentModel, sol);
+    assert.equal((await partner.models()).currentModel, astra);
   } finally { await f.close(); }
 });
 
-test('default preference is sol/Fast enabled; ignored config and malformed state or failed storage are visible', async () => {
+test('default preference is Astra medium with Fast enabled; ignored config and malformed state or failed storage are visible', async () => {
   const f = await fixture();
   try {
     const path = join(f.directory, 'partner.toml');
@@ -158,11 +164,11 @@ test('default preference is sol/Fast enabled; ignored config and malformed state
     const partner = await f.createPartner();
     await eventually(async () => !(await partner.models()).busy);
     const defaults = await partner.models();
-    assert.equal(defaults.currentModel, sol); assert.equal(defaults.fast, true); assert.equal(defaults.reasoningEffort, null);
+    assert.equal(defaults.currentModel, astra); assert.equal(defaults.fast, true); assert.equal(defaults.reasoningEffort, 'medium');
     const preference = join(f.workspace, '.lamplit', 'model-preference.json');
     await mkdir(preference);
-    await assert.rejects(partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit), code('model_unavailable'));
-    assert.equal((await partner.models()).currentModel, sol); assert.equal((await partner.models()).fast, true);
+    await assert.rejects(partner.selectModel(selection(terra, astra, 'thread-fake', false), allowed, commit), code('model_unavailable'));
+    assert.equal((await partner.models()).currentModel, astra); assert.equal((await partner.models()).fast, true);
     assert.equal((await readdir(join(f.workspace, '.lamplit'))).some(name => name.endsWith('.tmp')), false);
     await rm(preference, { recursive: true }); await partner.close();
     for (const malformed of ['{bad-json', JSON.stringify({ model: sol }), JSON.stringify({ model: sol, fast: 'true' })]) {
@@ -200,7 +206,7 @@ test('Post lookup before native start is busy; Post, Keet and alarms explicitly 
     await eventually(async () => post.conversationOpen > 0);
     assert.equal((await f.requests()).some(r => r.method === 'turn/start'), false);
     assert.equal((await partner.models()).busy, true);
-    await assert.rejects(partner.selectModel(selection(terra, sol), allowed, commit), code('model_busy'));
+    await assert.rejects(partner.selectModel(selection(terra, astra), allowed, commit), code('model_busy'));
     await eventually(async () => (await f.requests()).some(r => r.method === 'turn/start'));
     await eventually(async () => !(await partner.models()).busy);
     post.conversationMode = 'normal';
@@ -211,20 +217,20 @@ test('Post lookup before native start is busy; Post, Keet and alarms explicitly 
     const starts = (await f.requests()).filter(r => r.method === 'turn/start');
     assert.equal(starts.length, 3);
     for (const request of starts) {
-      assert.equal((request.params as { model: string }).model, sol);
+      assert.equal((request.params as { model: string }).model, astra);
       assert.equal((request.params as { serviceTierForTurn: string }).serviceTierForTurn, 'priority');
       assert.equal((request.params as { threadId: string }).threadId, 'thread-fake');
     }
     assert.equal(post.requests.some(r => r.tool === 'send_message'), false);
     await eventually(async () => !(await partner.models()).busy);
     let release!: () => void;
-    const switching = partner.selectModel(selection(terra, sol), async () => { await new Promise<void>(r => { release = r; }); return true; }, commit);
+    const switching = partner.selectModel(selection(terra, astra), async () => { await new Promise<void>(r => { release = r; }); return true; }, commit);
     await eventually(async () => !!release);
     await partner.ingestKeet({ type: 'message', eventId: 'model-keet-race', sequence: 2, messageId: { deviceId: 'test-peer', seq: 2 }, timestamp: 2, destination: { kind: 'dm', groupName: 'Test peer' }, senderLabel: 'Test peer', text: 'arrived during selection', addressing: { mentionsIdentity: false } });
     release(); await assert.rejects(switching, code('model_busy'));
     await eventually(async () => (await f.requests()).filter(r => r.method === 'turn/start').length === 4 && !(await partner.models()).busy);
-    assert.equal((await partner.models()).currentModel, sol);
-    assert.equal(((await f.requests()).filter(r => r.method === 'turn/start').at(-1)!.params as { model: string }).model, sol);
+    assert.equal((await partner.models()).currentModel, astra);
+    assert.equal(((await f.requests()).filter(r => r.method === 'turn/start').at(-1)!.params as { model: string }).model, astra);
     let count = 4;
     for (const [fast, model] of [[false, terra], [true, sol]] as const) {
       const before = await partner.models();
@@ -238,7 +244,7 @@ test('Post lookup before native start is busy; Post, Keet and alarms explicitly 
       for (const request of (await f.requests()).filter(r => r.method === 'turn/start').slice(-4)) {
         const params = request.params as Record<string, unknown>;
         assert.equal(params.model, model); assert.equal(params.serviceTierForTurn, fast ? 'priority' : 'default');
-        assert.equal(params.threadId, 'thread-fake'); assert.equal('effort' in params, false);
+        assert.equal(params.threadId, 'thread-fake'); assert.equal(params.effort, 'medium');
       }
     }
     await partner.close();
@@ -254,11 +260,11 @@ test('ambiguous durable human input blocks model/Fast through restart until nati
     await f.rejectStart(true);
     await assert.rejects(partner.submit(id, text));
     assert.equal((await partner.models()).busy, true);
-    await assert.rejects(partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit), code('model_busy'));
+    await assert.rejects(partner.selectModel(selection(terra, astra, 'thread-fake', false), allowed, commit), code('model_busy'));
     await partner.close(); partner = await f.createPartner();
     assert.equal((await partner.models()).busy, true);
-    await assert.rejects(partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit), code('model_busy'));
-    assert.equal((await partner.models()).currentModel, sol);
+    await assert.rejects(partner.selectModel(selection(terra, astra, 'thread-fake', false), allowed, commit), code('model_busy'));
+    assert.equal((await partner.models()).currentModel, astra);
     assert.equal((await partner.models()).fast, true);
     await partner.close();
     // A test-owned native history record, not a replay, resolves the uncertain identity.
@@ -271,7 +277,7 @@ test('ambiguous durable human input blocks model/Fast through restart until nati
     partner = await f.createPartner();
     await partner.historyIdle();
     assert.equal((await partner.models()).busy, false);
-    const result = await partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit);
+    const result = await partner.selectModel(selection(terra, astra, 'thread-fake', false), allowed, commit);
     assert.equal(result.currentModel, terra); assert.equal(result.fast, false);
     assert.equal((await partner.historyStore.inputSegment(id))?.item_id, 'reconciled-user');
     assert.equal((await f.requests()).filter(request => request.method === 'turn/start').length, 1, 'reconciliation must not replay the input');
@@ -308,8 +314,8 @@ test('legacy TOML model/Fast cannot affect default or saved preference at startu
       await writeFile(path, source);
       Object.assign(f.config, await loadConfig(path));
       let partner = await f.createPartner();
-      assert.equal((await partner.models()).currentModel, sol); assert.equal((await partner.models()).fast, true);
-      await partner.selectModel(selection(terra, sol, 'thread-fake', false), allowed, commit);
+      assert.equal((await partner.models()).currentModel, astra); assert.equal((await partner.models()).fast, true);
+      await partner.selectModel(selection(terra, astra, 'thread-fake', false), allowed, commit);
       await partner.close();
       // Reparse the unchanged legacy values, then resume with saved opposite preferences.
       Object.assign(f.config, await loadConfig(path));
@@ -322,12 +328,12 @@ test('legacy TOML model/Fast cannot affect default or saved preference at startu
       await rm(join(f.workspace, '.lamplit', 'model-preference.json'));
     }
     const threads = (await f.requests()).filter(request => request.method === 'thread/start' || request.method === 'thread/resume');
-    assert.deepEqual(threads.map(request => [(request.params as Record<string, unknown>).model, (request.params as Record<string, unknown>).serviceTier]), [[sol, 'priority'], [terra, 'default'], [sol, 'priority'], [terra, 'default']]);
+    assert.deepEqual(threads.map(request => [(request.params as Record<string, unknown>).model, (request.params as Record<string, unknown>).serviceTier]), [[astra, 'priority'], [terra, 'default'], [astra, 'priority'], [terra, 'default']]);
   } finally { await f.close(); }
 });
 
 test('reasoning selection persists and clearing restores configured or model default on the same thread', async () => {
-  for (const baseline of [undefined, 'medium'] as const) {
+  for (const baseline of [undefined, 'high'] as const) {
     const f = await fixture();
     if (baseline) f.appServer.env.FAKE_BASELINE_EFFORT = baseline;
     let partner = await f.createPartner();
@@ -342,17 +348,33 @@ test('reasoning selection persists and clearing restores configured or model def
     };
     try {
       assert.equal((await f.requests()).some(r => r.method === 'model/list'), false);
-      await change('gpt-6.2-sol', 'max'); await turn();
+      await turn();
+      await partner.close(); partner = await f.createPartner(); await turn();
+      const requests = await f.requests();
+      const threads = requests.filter(r => r.method === 'thread/start' || r.method === 'thread/resume');
+      assert.deepEqual(threads.map(r => {
+        const { model, serviceTier } = r.params as Record<string, unknown>;
+        return [r.method, model, serviceTier];
+      }),
+        [['thread/start', astra, 'priority'], ['thread/resume', astra, 'priority']]);
+      assert.deepEqual(requests.filter(r => r.method === 'turn/start').map(r => {
+        const { model, effort, serviceTierForTurn } = r.params as Record<string, unknown>;
+        return [model, effort, serviceTierForTurn];
+      }),
+        [[astra, 'medium', 'priority'], [astra, 'medium', 'priority']]);
+      await change(astra, 'max'); await turn();
       await partner.close(); partner = await f.createPartner();
       assert.equal((await partner.models()).reasoningEffort, 'max'); await turn();
-      await change('gpt-6.2-sol', null); await turn();
+      await change(astra, null); await turn();
       const starts = (await f.requests()).filter(r => r.method === 'turn/start');
-      assert.deepEqual(starts.map(r => (r.params as { effort?: string }).effort), ['max', 'max', baseline ?? 'low']);
+      assert.deepEqual(starts.map(r => (r.params as { effort?: string }).effort), ['medium', 'medium', 'max', 'max', baseline ?? 'low']);
       assert.ok(starts.every(r => (r.params as { threadId: string }).threadId === 'thread-fake'));
-      assert.deepEqual((await f.nativeState()).turnEfforts, ['max', 'max', baseline ?? 'low']);
+      assert.deepEqual((await f.nativeState()).turnEfforts, ['medium', 'medium', 'max', 'max', baseline ?? 'low']);
       await partner.close(); partner = await f.createPartner();
       assert.equal((await partner.models()).reasoningEffort, null); await turn();
       assert.equal((await f.nativeState()).turnEfforts.at(-1), baseline ?? 'low');
+      const last = (await f.requests()).filter(r => r.method === 'turn/start').at(-1)!;
+      assert.equal('effort' in (last.params as Record<string, unknown>), false);
     } finally { await f.close(); }
   }
 });
@@ -364,7 +386,13 @@ test('effort validation, stale writes, legacy records and model changes retain o
   const partner = await f.createPartner();
   try {
     const before = await partner.models(); assert.equal(before.reasoningEffort, null);
-    const input = { ...selection(), expectedReasoningEffort: null, reasoningEffort: 'high' };
+    assert.equal(before.currentModel, sol);
+    await partner.submit(crypto.randomUUID(), 'legacy effort');
+    await eventually(async () => !(await partner.models()).busy);
+    const start = (await f.requests()).find(r => r.method === 'turn/start')!;
+    assert.equal('effort' in (start.params as Record<string, unknown>), false);
+    assert.deepEqual(JSON.parse(await readFile(join(f.workspace, '.lamplit/model-preference.json'), 'utf8')), { model: sol, fast: true });
+    const input = { ...selection(sol, sol), expectedReasoningEffort: null, reasoningEffort: 'high' };
     await partner.selectModel(input, allowed, commit);
     await assert.rejects(partner.selectModel(input, allowed, commit), code('stale_model'));
     await assert.rejects(partner.selectModel({ ...input, expectedReasoningEffort: 'high', reasoningEffort: 'ultra' }, allowed, commit), code('invalid_request'));
@@ -382,7 +410,7 @@ test('unadvertised models and catalog failure affect Settings without blocking c
   const partner = await f.createPartner();
   try {
     assert.deepEqual((await partner.models()).availableModels.map(model => model.id), [sol]);
-    await assert.rejects(partner.selectModel(selection('gpt-6.2-sol'), allowed, commit), code('invalid_model'));
+    await assert.rejects(partner.selectModel(selection(astra), allowed, commit), code('invalid_model'));
     await writeFile(join(f.directory, 'control.json'), JSON.stringify({ modelListError: true }));
     await assert.rejects(partner.models(), code('model_unavailable'));
     await partner.submit(crypto.randomUUID(), 'chat without a catalog');

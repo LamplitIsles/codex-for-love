@@ -1,21 +1,26 @@
 ---
 name: cfl-release
-description: Update the Codex Forgejo Release pin or verify a Codex for Love snapshot. Use for native artifact upgrades and installed-package acceptance.
+description: Update the Codex Generic Package pin or verify a Codex for Love snapshot. Use for native artifact upgrades and installed-package acceptance.
 ---
 
 # CFL release
 
-CFL consumes a pinned Linux x64 Codex Release from
-[`codex-build`](https://forgejo.n5.guion.io/LamplitIsles/codex-build).
+CFL consumes a pinned Linux x64 archive from
+[`codex-build`](https://code.sfang.space/LamplitIsles/codex-build) via Forgejo Generic Packages.
 Woodpecker publishes commit-identified CFL snapshots to Forgejo on pushes to
 `main`. Start with the [Forgejo snapshots](../../docs/operator-guide.md#forgejo-snapshots)
 operator instructions. Shio promotion is a separate operation.
 
 ## Update the native artifact
 
-1. Inspect the exact published Release. Download the archive anonymously, verify
-   its SHA-256 against the reviewed checksum, and check its app-server, helper,
-   provenance and licenses. Record the upstream version and artifact digest.
+1. After the version change merges in `codex-build`, use the App package
+   credential selection to download `codex-linux-x64-musl.tar.gz` and its
+   `.sha256` sidecar from
+   `https://code.sfang.space/api/packages/LamplitIsles/generic/codex-build/<version>/`.
+   Keep credentials out of arguments and logs. Verify the archive digest against
+   the sidecar and publisher evidence, and check the merged revision, upstream
+   source, app-server, helper and licenses. Record the version and digest.
+   Inspect partial or uncertain publications before any further writes.
 2. Update the archive and file digests together with the supported Codex version.
    Refresh the SDK protocol from the matching Codex version where needed and
    update source attribution in `docs/IMPORTS.md`.
