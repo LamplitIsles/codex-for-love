@@ -79,23 +79,26 @@ export async function startChatSyncFeed(backend: SyncChatBackend, writer: Writer
     }
   };
   const publishSharedInput = (input: ChatMessage, reply: ChatMessage, successor: string) => {
-    const key = lookup(input.id);
-    if (!key) throw new Error('Chat order boundary unavailable');
+    // The input keeps its original turn even as earlier replies are inserted
+    // between it and that turn's reply. Only the ordering boundary moves.
+    const [original] = writer.store.query({
+      query: 'SELECT orderKey, turnId FROM chat_rows WHERE id = ?',
+      bindValues: [JSON.stringify([sessionId, input.id, -1])],
+    }) as Array<{ orderKey: string; turnId: string | null }>;
+    if (!original?.orderKey || !original.turnId) throw new Error('Chat order boundary unavailable');
     const following = (orderKey: string) => (writer.store.query({
       query: 'SELECT messageId, orderKey, turnId, role FROM chat_rows WHERE sessionId = ? AND orderKey > ? ORDER BY orderKey, segmentIndex LIMIT 1',
       bindValues: [sessionId, orderKey],
     }) as Array<{ messageId: string; orderKey: string; turnId: string | null; role: string }>)[0];
     // A retry may already have committed the earlier reply (all its
     // segments share one key) before obtaining the upstream proof.
-    let later = following(key);
+    let later = following(original.orderKey);
     if (later?.messageId === reply.id) {
       if (later.turnId !== reply.turnId) throw new Error('Published chat source changed');
       later = following(later.orderKey);
     } else if (lookup(reply.id)) throw new Error('Published chat order changed');
     if (later?.role !== 'agent' || later.turnId !== successor) throw new Error('Chat order boundary unavailable');
-    // Keep U in the window as the lower bound. Validate it against the
-    // original row with the successor's turn ID and all other fields intact.
-    publish([{ ...input, turnId: successor }, reply], { after: later.messageId });
+    publish([{ ...input, turnId: original.turnId }, reply], { after: later.messageId });
   };
   const liveMessages = (next: ChatView): ChatMessage[] => {
     const messages = [...next.messages];
