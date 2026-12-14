@@ -78,6 +78,25 @@ export async function startChatSyncFeed(backend: SyncChatBackend, writer: Writer
       publisher.publish(message, key);
     }
   };
+  const publishSharedInput = (input: ChatMessage, reply: ChatMessage, successor: string) => {
+    const key = lookup(input.id);
+    if (!key) throw new Error('Chat order boundary unavailable');
+    const following = (orderKey: string) => (writer.store.query({
+      query: 'SELECT messageId, orderKey, turnId, role FROM chat_rows WHERE sessionId = ? AND orderKey > ? ORDER BY orderKey, segmentIndex LIMIT 1',
+      bindValues: [sessionId, orderKey],
+    }) as Array<{ messageId: string; orderKey: string; turnId: string | null; role: string }>)[0];
+    // A retry may already have committed the earlier reply (all its
+    // segments share one key) before obtaining the upstream proof.
+    let later = following(key);
+    if (later?.messageId === reply.id) {
+      if (later.turnId !== reply.turnId) throw new Error('Published chat source changed');
+      later = following(later.orderKey);
+    } else if (lookup(reply.id)) throw new Error('Published chat order changed');
+    if (later?.role !== 'agent' || later.turnId !== successor) throw new Error('Chat order boundary unavailable');
+    // Keep U in the window as the lower bound. Validate it against the
+    // original row with the successor's turn ID and all other fields intact.
+    publish([{ ...input, turnId: successor }, reply], { after: later.messageId });
+  };
   const liveMessages = (next: ChatView): ChatMessage[] => {
     const messages = [...next.messages];
     const stream = next.streamingReply;
@@ -265,6 +284,7 @@ export async function startChatSyncFeed(backend: SyncChatBackend, writer: Writer
     };
     const saveSearch = async (search: NonNullable<NativeChatSyncProgress['search']>) => { await save({ search }); };
     const prove = async (messages: readonly ChatMessage[]) => {
+      abort.signal.throwIfAborted();
       if (checkpoint.upstream && checkpoint.upstream !== 'empty' && !await progress.verify(checkpoint.upstream, abort.signal)) throw new Error('Chat sync S2 boundary changed');
       const proof = await progress.confirm([...new Set(messages.map(message => message.id))], abort.signal);
       if (!proof && messages.length) throw new Error('Chat sync S2 boundary missing');
@@ -322,6 +342,7 @@ export async function startChatSyncFeed(backend: SyncChatBackend, writer: Writer
           const page = await nativeSyncOlderPage(native, position, source, saveSearch, abort.signal);
           cachedOlderSource = page.source ? { phase: 'ready', ...page.source } : null;
           await enqueue(() => {
+            if (page.sharedInputTurnId) return publishSharedInput(page.messages[0]!, page.messages[1]!, page.sharedInputTurnId);
             const after = position?.afterMessageId ?? (!firstPublished(page.messages) ? lastPublished() : undefined);
             publish(page.messages, after ? { after } : {});
           });

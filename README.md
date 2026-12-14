@@ -161,6 +161,8 @@ sync cursor.
 
 When an upgrade changes the chat projection schema, CFL rebuilds derived SQLite
 state from the same event log, and the Node adapter retains the old derived file.
+If history backfill stopped at two adjacent completed turns that share one text
+input, CFL resumes from the saved checkpoint and shows both replies in order.
 See [conversation behavior](docs/operator-guide.md#conversation-behavior).
 
 If synchronization is unavailable, the chat sync endpoints return 503 while

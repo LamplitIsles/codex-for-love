@@ -65,7 +65,7 @@ type CursorResult = { messages: import('@lamplit/contracts').ChatMessage[]; clea
 export async function nativeSyncOlderPage(
   native: NativeSyncHistory, position: Older | null, search: NativeChatSyncProgress['search'],
   save: (search: Search) => Promise<void>, signal: AbortSignal,
-): Promise<CursorResult & { older: Older; initialNewer?: Newer; source?: { turnId: string; turnCursor: string; firstSourceId: string } }> {
+): Promise<CursorResult & { older: Older; initialNewer?: Newer; sharedInputTurnId?: string; source?: { turnId: string; turnCursor: string; firstSourceId: string } }> {
   signal.throwIfAborted();
   if (position?.done) throw new Error('Invalid older history continuation');
   const turnPage = await native.historyTurnPage(search?.turnCursor ?? position?.turnCursor ?? undefined, 'desc', 'notLoaded', signal);
@@ -103,7 +103,22 @@ export async function nativeSyncOlderPage(
   const older = { turnCursor: nativePage.nextCursor ? turnCursor : turnPage.nextCursor,
     itemCursor: nativePage.nextCursor, done: nativePage.nextCursor === null && turnPage.nextCursor === null,
     afterMessageId: messages[0]?.id ?? position?.afterMessageId ?? null };
-  return { messages, older, initialNewer, clearSearch: nativePage.nextCursor === null,
+  // An empty or skipped turn can carry afterMessageId across a gap. Only
+  // accept an overlap with the immediate completed successor, including
+  // when resuming a checkpoint without any in-memory turn information.
+  const [input, reply] = messages;
+  let sharedInputTurnId: string | undefined;
+  if (completePage && !position?.itemCursor && turn.status === 'completed' && messages.length === 2
+    && input?.id === source && source === position?.afterMessageId && input.operationId === source
+    && input.turnId === turn.id && input.role === 'user' && input.text && !input.source
+    && !input.images && !input.files && !input.voice && !input.ui && !input.imageState
+    && reply?.role === 'agent' && reply.turnId === turn.id && reply.text && reply.textState !== 'streaming') {
+    const current = await native.historyTurnPage(turnCursor, 'asc', 'notLoaded', signal);
+    if (current.turn?.id !== turn.id || current.turn.status !== 'completed' || !current.nextCursor) throw new Error('Chat history changed');
+    const next = await native.historyTurnPage(current.nextCursor, 'asc', 'notLoaded', signal);
+    if (next.turn?.status === 'completed' && next.turn.id !== turn.id) sharedInputTurnId = next.turn.id;
+  }
+  return { messages, older, initialNewer, sharedInputTurnId, clearSearch: nativePage.nextCursor === null,
     ...(nativePage.nextCursor ? { source: { turnId: turn.id, turnCursor, firstSourceId: source } } : {}) };
 }
 
