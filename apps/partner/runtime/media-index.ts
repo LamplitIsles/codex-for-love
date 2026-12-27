@@ -39,6 +39,7 @@ export const mediaIndexSchema = `
     photo_path TEXT,
     photo_type TEXT,
     photo_origin TEXT CHECK(photo_origin IN ('human','agent','historical')),
+    voice_title TEXT,
     UNIQUE(collection_id,kind,identity),
     CHECK((kind = 'photo' AND photo_name IS NOT NULL AND photo_path IS NOT NULL AND photo_type IS NOT NULL AND photo_origin IS NOT NULL)
           OR (kind != 'photo' AND turn_id IS NOT NULL AND message_id IS NOT NULL AND ref_id IS NOT NULL))

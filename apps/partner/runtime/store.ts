@@ -325,6 +325,9 @@ export class Store {
         );
         ${mediaIndexSchema}
       `);
+      if (!this.db.prepare('PRAGMA table_info(chat_media_entries)').all().some(column => column.name === 'voice_title')) {
+        this.db.exec('ALTER TABLE chat_media_entries ADD COLUMN voice_title TEXT');
+      }
       const keetColumns = this.db.prepare('PRAGMA table_info(keet_sources)').all();
       // A pre-upgrade pending source has no proof that its native request was never sent.
       if (!keetColumns.some(column => column.name === 'dispatch_state')) this.db.exec('ALTER TABLE keet_sources ADD COLUMN dispatch_state TEXT');

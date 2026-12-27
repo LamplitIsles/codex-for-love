@@ -8,6 +8,30 @@ import { test } from 'node:test';
 import { historyMediaCollection, mediaIndexIdentity, readMediaIndexPage, readMediaIndexPhoto, readMediaIndexPhotoAtPath, readMediaIndexView, type MediaIndexEntry } from '../runtime/media-index.ts';
 import { Store } from '../runtime/store.ts';
 
+test('opening a pre-title media index preserves existing voices without assigning titles', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cfl-media-upgrade-'));
+  const path = join(directory, 'session.sqlite');
+  const voice = { kind: 'voice', messageId: 'old', turnId: 'turn', audioId: 'audio', createdAt: 1 } as const;
+  try {
+    const store = new Store(path);
+    try { await store.writeMediaIndex('current', [voice], undefined, undefined, 'session'); }
+    finally { await store.close(); }
+    const legacy = new DatabaseSync(path);
+    try { legacy.exec('ALTER TABLE chat_media_entries DROP COLUMN voice_title'); }
+    finally { legacy.close(); }
+
+    for (let i = 0; i < 2; i++) {
+      const reopened = new Store(path);
+      await reopened.close();
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        assert.equal(db.prepare('SELECT voice_title FROM chat_media_entries').get()?.voice_title, null);
+        assert.deepEqual(readMediaIndexPage(db, 'current', 'voice', 1), [voice]);
+      } finally { db.close(); }
+    }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('photos switch as a complete snapshot and remain readable after the writer closes', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'cfl-media-index-'));
   const path = join(directory, 'session.sqlite');
