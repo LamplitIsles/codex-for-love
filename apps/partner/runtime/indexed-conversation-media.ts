@@ -13,7 +13,7 @@ const markerSchema = z.object({ threadId: z.string().min(1) }).passthrough();
 const fileSchema = z.object({ name: z.string(), media_type: z.string(), size: z.number().int().nonnegative(), path: z.string() });
 
 /** Read only a published page and its exact file records, then recheck the view after filesystem probes. */
-export async function readIndexedMediaPage(database: string, markerPath: string, expectedSession: string | undefined, kind: MediaKind, cursor?: string): Promise<{ items: unknown[]; nextCursor: string | null }> {
+export async function readIndexedMediaPage(database: string, markerPath: string, expectedSession: string | undefined, kind: MediaKind, cursor?: string, includeVoiceTitles = false): Promise<{ items: unknown[]; nextCursor: string | null }> {
   const marker = await readFile(markerPath, 'utf8');
   const sessionId = markerSchema.parse(JSON.parse(marker)).threadId;
   const db = new DatabaseSync(database, { readOnly: true });
@@ -36,7 +36,7 @@ export async function readIndexedMediaPage(database: string, markerPath: string,
           if (decoded[0] !== sessionId || decoded[1] !== kind) throw new Error('Invalid cursor scope');
           after = { createdAt: decoded[2], identity: decoded[3] };
         }
-        const entries = readMediaIndexPage(db, view.collectionId, kind, 31, after);
+        const entries = readMediaIndexPage(db, view.collectionId, kind, 31, after, includeVoiceTitles);
         const lookup = db.prepare('SELECT name,media_type,size,path FROM input_files WHERE id=? AND operation_id=? AND owner_id=? AND session_id=?');
         const selected = entries.slice(0, 30).map(entry => {
           if (entry.kind !== 'file') return { entry };
@@ -51,7 +51,7 @@ export async function readIndexedMediaPage(database: string, markerPath: string,
     const lock = join(dirname(database), `conversation-media-${first.view.generation}.lock`);
     if (!await privateFileLockHeld(lock)) throw new Error('Media directory unavailable');
     const items = await Promise.all(first.selected.map(async ({ entry, file }) => {
-      if (entry.kind === 'voice') return { messageId: entry.messageId, createdAt: entry.createdAt, voice: { id: entry.audioId } };
+      if (entry.kind === 'voice') return { messageId: entry.messageId, createdAt: entry.createdAt, voice: { id: entry.audioId, ...(entry.title ? { title: entry.title } : {}) } };
       if (entry.kind !== 'file' || !file) throw new Error('Invalid media member');
       const availability = await lstat(file.path).then(info => info.isFile() && !info.isSymbolicLink() && info.size === file.size ? 'available' : 'missing', () => 'missing');
       return { messageId: entry.messageId, createdAt: entry.createdAt, file: { attachmentId: entry.attachmentId, name: file.name, size: file.size, mediaType: file.mediaType, availability } };

@@ -12,6 +12,7 @@ import { partnerPaths } from './storage-paths.ts';
 import { synthesizeSpeech } from './speech.ts';
 import { elevenLabsSpeech } from './elevenlabs-voice.ts';
 import { readPhoto, readPhotoPage } from './photo-index.ts';
+import { voiceTitle } from './voice-title.ts';
 import { readIndexedMediaPage } from './indexed-conversation-media.ts';
 import { join } from 'node:path';
 import { StickerCatalog, stickerMetadataSchema } from './sticker-catalog.ts';
@@ -89,7 +90,10 @@ server.registerTool('send_ui', {
   description: `Send a standalone, display-focused interface into this conversation. It supports local tabs, media playback and modal opening; it does not return user input or actions. Use only when a structured interface helps. Supply one A2UI 1.0 Candidate surface: {"version":"1.0","createSurface":{"surfaceId":"example","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json","components":[{"id":"root","component":"Column","children":["title"]},{"id":"title","component":"Text","text":"Hello"}]}}. Components are a flat array connected by unique IDs, rooted at root; each child must exist and have exactly one parent. Supported: Text, Image, Icon, Video, AudioPlayer, Row, Column, List, Card, Tabs, Modal, Divider, Button. Text uses text; Image, Video and AudioPlayer use url, with optional Image/AudioPlayer description and Video posterUrl; Icon uses a Basic Catalog name such as star. Row, Column and List use children: [id]; Card uses child: id; Tabs uses tabs: [{title,child}]; Modal uses trigger and content IDs. A Modal trigger must be a Button with child and action {"event":{"name":"open_modal"}}; buttons are not supported elsewhere. Text, descriptions and tab titles can bind a top-level string in createSurface.dataModel using {"@path":"/key"}. Other actions, functions, input controls and HTML/code are unavailable. Media URLs must be literal HTTPS, a workspace: reference described in the ui parameter, or an approved conversation media path. Keep the surface under 16 KiB, 100 nodes and 16 levels.`,
   inputSchema: { ui: z.record(z.string(), z.unknown()).describe('One A2UI createSurface message, not a JSON string. For workspace media URLs use workspace: followed by a URI-encoded workspace path, for example workspace:images%2Fphoto.png, workspace:music%2Fsong.wav or workspace:video%2Fclip.mp4. Images support PNG/JPEG/WebP/GIF, audio WAV/MP3 and video MP4. These are live files: changes or deletion affect later viewing. Use your normal tools to generate files; UI cannot execute code.') },
 }, async ({ ui }) => sendUiResult(ui));
-server.registerTool('send_voice', { description: 'Send one standalone Voice message. Use only for a short deliberate spoken message; it never adds a transcript.', inputSchema: { text: z.string().trim().min(1).max(240) } }, async ({ text }, extra) => {
+server.registerTool('send_voice', { description: 'Send one standalone Voice message. Use only for a short deliberate spoken message; it never adds a transcript.', inputSchema: {
+  text: z.string().trim().min(1).max(240),
+  title: voiceTitle.optional().describe('给日后翻到这条声音的人留个题名。可以是题献、玩笑、一句没说出口的话，不必总结。想不到就留空。标题不会念出来。'),
+} }, async ({ text, title }, extra) => {
   try {
     if (!configPath) throw new Error('Voice dispatch is unavailable');
     const selection = await (await loadTtsSettings(configPath)).selection();
@@ -103,7 +107,7 @@ server.registerTool('send_voice', { description: 'Send one standalone Voice mess
       : provider === 'elevenlabs'
         ? await synthesizeSpeech({ provider, voice, text, audioDir, signal: extra.signal, elevenLabs: (normalized, signal) => elevenLabsSpeech({ apiKey: selection.keys.elevenlabs, text: normalized, voice, signal }) })
         : await synthesizeSpeech({ provider, voice, speed, endpoint: 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation', model: provider === 'alibaba' ? 'qwen3-tts-flash' : 'seed-tts-2.0', credential: selection.keys[provider], text, audioDir, signal: extra.signal });
-    return { content: [{ type: 'text' as const, text: JSON.stringify({ kind: 'voice', audioId: id }) }] };
+    return { content: [{ type: 'text' as const, text: JSON.stringify({ kind: 'voice', audioId: id, title: title || undefined }) }] };
   } catch (error) { return { content: [{ type: 'text' as const, text: 'Voice synthesis failed' }], isError: true }; }
 });
 const stickerPage = { limit: z.number().int().min(1).max(30).optional(), cursor: z.string().min(1).max(16).optional(), query: z.string().max(100).optional() };

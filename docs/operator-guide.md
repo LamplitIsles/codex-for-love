@@ -354,6 +354,14 @@ the path passed to it:
   Alibaba and ElevenLabs do not support speed; MiniMax and ByteDance accept
   0.5–2.0. Companion `send_voice` delivers a standalone playable message with
   no transcript. Cached MP3s live under `<workspace>/.lamplit/audio/`.
+  The optional `title` is single-line plain text, limited to 120 UTF-16 code
+  units after trimming. Blank titles are omitted. C0, U+007F–009F, U+2028–202E
+  and U+2066–2069 are rejected before synthesis, including at the edges.
+  Only `text` is spoken. Titles stay out of chat, sync, notifications and CFL
+  application logs. Native Codex tool history can retain arguments and results.
+  The media index derives titles from successful results only. Startup adds
+  the nullable column automatically. Leave older messages untitled and never
+  resend a voice to add a title.
 
 - The Companion MCP tools are `update_relationship`, `set_signature`,
   `read_relationship_history`, `list_photos`, `roll_dice`, and `send_voice`; Codex supplies

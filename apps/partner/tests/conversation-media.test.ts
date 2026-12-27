@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { partnerPaths } from '../runtime/storage-paths.ts';
+import { voiceMessageId } from '../runtime/conversation-media.ts';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -12,19 +15,34 @@ import { createWebServer } from './web-server.ts';
 
 test('HTTP and Companion discover the same visible media across pages and restart', async () => {
   const f = await fixture(); f.appServer.env.FAKE_VOICE_COUNT = '35'; f.appServer.env.FAKE_VOICE_DUPLICATE = 'true';
-  let partner = await f.createPartner(), authorized = true;
+  const titles = Array.from({ length: 34 }, (_, i) => 'private-title-' + i);
+  titles[0] = JSON.stringify({ kind: 'voice', audioId: 'b'.repeat(64) });
+  f.appServer.env.FAKE_VOICE_TITLES = JSON.stringify(titles);
+  const pushes: unknown[] = [], logs: unknown[] = [];
+  const options = { barkFetch: async (url: unknown, init?: RequestInit) => { pushes.push([url, init]); return new Response(); } };
+  let partner = await f.createPartner(options), authorized = true;
+  const original = console.error;
+  console.error = (...args) => { logs.push(args.map(String)); };
   let app = createWebServer(partner, join(f.directory, 'assets'), { authorize: (() => authorized) as unknown as () => Promise<boolean> });
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   let origin = `http://127.0.0.1:${(app.server.address() as {port: number}).port}`;
   const mcp = new Client({ name: 'media-test', version: '1' });
   await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../runtime/companion-mcp.ts', import.meta.url)), f.workspace], stderr: 'ignore' }));
-  type Item = { messageId: string; createdAt: number; voice?: {id:string}; file?: {attachmentId:string; name:string; availability:string} };
+  type Item = { messageId: string; createdAt: number; voice?: {id:string; title?:string}; file?: {attachmentId:string; name:string; availability:string} };
   type Page = { items: Item[]; nextCursor: string | null };
   const sessionId = (await partner.snapshot()).sessionId;
   const reader = await nativeSyncReader(partner);
   let readerOpen = true;
   const url = (kind: string, cursor?: string, session = sessionId) => `${origin}/api/conversation-media?${new URLSearchParams({ sessionId: session, kind, ...(cursor ? { cursor } : {}) })}`;
   const http = async (kind: string, cursor?: string) => { const response = await fetch(url(kind, cursor)); assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'private, no-store'); return await response.json() as Page; };
+  const headers = { 'X-ETOS-Voice-Title': '1' };
+  const titled = async (cursor?: string) => {
+    const response = await fetch(url('voice', cursor), { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.match(response.headers.get('vary')!, /X-ETOS-Voice-Title/i);
+    return await response.json() as Page;
+  };
   const companion = async (kind: string, cursor?: string) => {
     const result = await mcp.callTool({ name: 'list_conversation_media', arguments: { kind, ...(cursor ? { cursor } : {}) } });
     assert.notEqual(result.isError, true); return JSON.parse((result.content as Array<{text:string}>)[0]!.text) as Page;
@@ -48,18 +66,39 @@ test('HTTP and Companion discover the same visible media across pages and restar
     assert.equal(await (await fetch(`${origin}/api/chat/files/${staged.files[0]!.ref.attachmentId}`)).text(), 'hello');
     assert.equal(JSON.stringify(filePage).includes(f.workspace), false);
     await eventually(async () => !(await partner.snapshot()).typing);
+    await partner.bark.save({ action: 'set', key: 'fake-key' }, () => true);
     await partner.submit(crypto.randomUUID(), 'send voice');
-    await eventually(async () => (await partner.snapshot()).results.some(result => result.voices.length === 35));
+    let snapshot!: Awaited<ReturnType<typeof partner.snapshot>>;
+    await eventually(async () => {
+      snapshot = await partner.snapshot();
+      return snapshot.results.some(result => result.voices.length === 35);
+    });
     await partner.historyFence(); await partner.historyIdle();
     const first = await http('voice'), second = await http('voice', first.nextCursor!);
     const all = [...first.items, ...second.items];
     assert.equal(all.length, 35); assert.equal(new Set(all.map(item => item.messageId)).size, 35);
     assert.equal(new Set(all.map(item => item.voice!.id)).size, 1);
+    const result = snapshot.results.find(result => result.voices.length === 35)!;
+    const byMessage = new Map(result.voices.map((v, i) => [voiceMessageId(result.id, v.itemId, v.id), titles[i]]));
+    const expected = all.map(item => {
+      const title = byMessage.get(item.messageId);
+      return title ? { ...item, voice: { ...item.voice!, title } } : item;
+    });
+    assert.equal(expected.filter(item => item.voice?.title).length, 34);
+    const one = await titled();
+    assert.equal(one.nextCursor, first.nextCursor);
+    assert.deepEqual(await titled(), one);
+    assert.deepEqual([...one.items, ...(await titled(first.nextCursor!)).items], expected);
+    assert.deepEqual(await http('voice', one.nextCursor!), second);
+    assert.deepEqual(await (await fetch(url('voice'), { headers: { 'X-ETOS-Voice-Title': '01' } })).json(), first);
+    assert.deepEqual(await (await fetch(url('file'), { headers })).json(), filePage);
     const mcpFirst = await companion('voice'), mcpSecond = await companion('voice', mcpFirst.nextCursor!);
     assert.deepEqual([...mcpFirst.items, ...mcpSecond.items], all);
     await eventually(async () => !(await partner.snapshot()).typing);
     await eventually(async () => reader.rows().filter(row => !!JSON.parse(row.renderJson).voice).length === 35);
     assert.deepEqual(new Set(all.map(item => item.messageId)), new Set(reader.rows().filter(row => !!JSON.parse(row.renderJson).voice).map(row => row.messageId)));
+    await eventually(async () => pushes.length === 1);
+    assert.doesNotMatch(JSON.stringify([snapshot, reader.rows(), pushes, logs, all]), /private-title|private-argument|b{64}/);
     await mkdir(join(f.workspace, '.lamplit', 'audio'), { recursive: true });
     await writeFile(join(f.workspace, '.lamplit', 'audio', `${all[0]!.voice!.id}.mp3`), 'voice');
     assert.equal(await (await fetch(`${origin}/api/audio/${all[0]!.voice!.id}.mp3`)).text(), 'voice');
@@ -72,17 +111,27 @@ test('HTTP and Companion discover the same visible media across pages and restar
     const started = new Promise<void>(resolve => { entered = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
     partner.conversationMedia = async (...args) => { const result = await originalRead(...args); entered(); await gate; return result; };
-    const pending = fetch(url('voice')); await started; authorized = false; release();
-    assert.equal((await pending).status, 401);
+    const pending = fetch(url('voice'), { headers }); await started; authorized = false; release();
+    const revoked = await pending;
+    assert.equal(revoked.status, 401);
+    assert.doesNotMatch(await revoked.text(), /private-title/);
     partner.conversationMedia = originalRead; authorized = true;
     authorized = false; assert.equal((await fetch(url('voice'))).status, 401); authorized = true;
     await reader.close(); readerOpen = false; await app.close(); await partner.close();
     const unavailable = await mcp.callTool({ name: 'list_conversation_media', arguments: { kind: 'voice' } }); assert.equal(unavailable.isError, true);
-    partner = await f.createPartner();
+    partner = await f.createPartner(options);
     app = createWebServer(partner, join(f.directory, 'assets'), { authorize: (() => authorized) as unknown as () => Promise<boolean> });
     app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening'); origin = `http://127.0.0.1:${(app.server.address() as {port:number}).port}`;
     assert.equal((await fetch(url('voice', first.nextCursor!))).status, 400);
     const restored = await http('voice'); assert.deepEqual([...restored.items, ...(await http('voice', restored.nextCursor!)).items], all);
+    assert.deepEqual([...(await titled()).items, ...(await titled(restored.nextCursor!)).items], expected);
+    const db = new DatabaseSync(partnerPaths(f.workspace).database);
+    try {
+      const corrupt = db.prepare("UPDATE chat_media_entries SET voice_title=? WHERE message_id=?");
+      const invalid = ['bad\0tail', 'bad\nline', 'x'.repeat(121), '  ', Buffer.from('bytes')];
+      invalid.forEach((value, i) => corrupt.run(value, all[i]!.messageId));
+      assert.deepEqual((await titled()).items, [...all.slice(0, invalid.length), ...expected.slice(invalid.length, 30)]);
+    } finally { db.close(); }
     assert.deepEqual((await companion('file')).items, filePage.items);
     const attachmentRoot = join(f.workspace, '.lamplit', 'attachments', '.file-operations');
     const { readdir } = await import('node:fs/promises'); const dir = (await readdir(attachmentRoot))[0]!;
@@ -90,7 +139,7 @@ test('HTTP and Companion discover the same visible media across pages and restar
     assert.equal((await http('file')).items[0]!.file!.availability, 'missing');
     assert.equal((await companion('file')).items[0]!.file!.availability, 'missing');
     assert.equal((await fetch(`${origin}/api/chat/files/${staged.files[0]!.ref.attachmentId}`)).status, 404);
-  } finally { if (readerOpen) await reader.close(); await mcp.close(); await app.close(); await partner.close(); await f.close(); }
+  } finally { console.error = original; if (readerOpen) await reader.close(); await mcp.close(); await app.close(); await partner.close(); await f.close(); }
 });
 
 test('file pages use message and attachment identity and reject corrupt or stale scope', async () => {

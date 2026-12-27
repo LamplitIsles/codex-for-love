@@ -1,3 +1,4 @@
+import { optionalVoiceTitle } from './voice-title.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ConversationImageOrigin } from './conversation-images.ts';
@@ -5,7 +6,7 @@ import type { ConversationImageOrigin } from './conversation-images.ts';
 type Photo = { kind: 'photo'; id: string; createdAt: number; turnId?: string; attachmentId?: string;
   filename: string; path: string; mediaType: string; origin: ConversationImageOrigin };
 type File = { kind: 'file'; messageId: string; turnId: string; createdAt: number; attachmentId: string };
-type Voice = { kind: 'voice'; messageId: string; turnId: string; createdAt: number; audioId: string; itemId?: string };
+type Voice = { kind: 'voice'; messageId: string; turnId: string; createdAt: number; audioId: string; itemId?: string; title?: string };
 export type LiveMediaMember = Pick<File, 'kind' | 'turnId' | 'messageId' | 'attachmentId'>
   | Pick<Voice, 'kind' | 'turnId' | 'messageId'>;
 export type MediaIndexEntry = Photo | File | Voice;
@@ -72,8 +73,8 @@ export function writeMediaIndex(db: DatabaseSync, collectionId: string, entries:
   // A shared or previously unowned catalogue ID cannot prove exclusive ownership.
   // A positively observed live member joins an in-progress scan of the same session and turn.
   const insert = db.prepare(`
-    INSERT INTO chat_media_entries(collection_id,kind,identity,sort_key,created_at,turn_id,message_id,ref_id,photo_name,photo_path,photo_type,photo_origin,owner_session,native_item_id,scan_pass)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?,(
+    INSERT INTO chat_media_entries(collection_id,kind,identity,sort_key,created_at,turn_id,message_id,ref_id,photo_name,photo_path,photo_type,photo_origin,owner_session,native_item_id,voice_title,scan_pass)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?,(
       SELECT json_extract(position,'$.current.pass') FROM chat_media_scan
       WHERE session_id=? AND json_extract(position,'$.current.turnId')=?
     ),''))
@@ -81,6 +82,7 @@ export function writeMediaIndex(db: DatabaseSync, collectionId: string, entries:
       owner_session=CASE WHEN owner_session=excluded.owner_session AND turn_id IS excluded.turn_id THEN owner_session END,
       native_item_id=CASE WHEN owner_session=excluded.owner_session AND turn_id IS excluded.turn_id
         THEN COALESCE(native_item_id,excluded.native_item_id) END,
+      voice_title=excluded.voice_title,
       scan_pass=CASE WHEN excluded.scan_pass<>'' THEN excluded.scan_pass WHEN turn_id=excluded.turn_id THEN scan_pass ELSE '' END,
       created_at=excluded.created_at,turn_id=excluded.turn_id,message_id=excluded.message_id,ref_id=excluded.ref_id,
       photo_name=excluded.photo_name,photo_path=excluded.photo_path,photo_type=excluded.photo_type,photo_origin=excluded.photo_origin
@@ -89,9 +91,10 @@ export function writeMediaIndex(db: DatabaseSync, collectionId: string, entries:
     const identity = mediaIndexIdentity(entry);
     const key = sortKey(identity);
     if (entry.kind === 'photo') insert.run(collectionId, entry.kind, identity, key, entry.createdAt, entry.turnId ?? null, null,
-      entry.attachmentId ?? null, entry.filename, entry.path, entry.mediaType, entry.origin, sessionId ?? null, null, scanPass ?? null, sessionId ?? null, entry.turnId ?? null);
+      entry.attachmentId ?? null, entry.filename, entry.path, entry.mediaType, entry.origin, sessionId ?? null, null, null, scanPass ?? null, sessionId ?? null, entry.turnId ?? null);
     else insert.run(collectionId, entry.kind, identity, key, entry.createdAt, entry.turnId, entry.messageId,
-      entry.kind === 'file' ? entry.attachmentId : entry.audioId, null, null, null, null, sessionId ?? null, entry.kind === 'voice' ? entry.itemId ?? null : null, scanPass ?? null, sessionId ?? null, entry.turnId ?? null);
+      entry.kind === 'file' ? entry.attachmentId : entry.audioId, null, null, null, null, sessionId ?? null, entry.kind === 'voice' ? entry.itemId ?? null : null,
+      entry.kind === 'voice' ? entry.title ?? null : null, scanPass ?? null, sessionId ?? null, entry.turnId ?? null);
   }
   if (!publish) return;
   if (publish.collectionId !== collectionId) throw new Error('Media publication does not match its collection');
@@ -111,6 +114,7 @@ export function readMediaIndexView(db: DatabaseSync, kind: MediaIndexView['kind'
 }
 
 type Row = {
+  voice_title?: Uint8Array | null;
   kind: MediaIndexEntry['kind']; identity: string; created_at: number; turn_id: string | null; message_id: string | null; ref_id: string | null;
   photo_name: string | null; photo_path: string | null; photo_type: string | null; photo_origin: ConversationImageOrigin | null;
 };
@@ -125,11 +129,22 @@ function photoEntry(row: Row): Photo {
 function mediaEntry(row: Row): MediaIndexEntry {
   if (row.kind === 'photo') return photoEntry(row);
   const common = { turnId: row.turn_id!, messageId: row.message_id!, createdAt: row.created_at };
-  return row.kind === 'file' ? { kind: row.kind, ...common, attachmentId: row.ref_id! } : { kind: row.kind, ...common, audioId: row.ref_id! };
+  if (row.kind === 'file') return { kind: row.kind, ...common, attachmentId: row.ref_id! };
+  const voice: Voice = { kind: row.kind, ...common, audioId: row.ref_id! };
+  if (row.voice_title) {
+    // SQLite text bindings can truncate embedded NUL. Validate the complete UTF-8 bytes.
+    try {
+      const title = optionalVoiceTitle(new TextDecoder('utf-8', { fatal: true }).decode(row.voice_title));
+      if (title) voice.title = title;
+    } catch { /* Omit a corrupt title without losing the message. */ }
+  }
+  return voice;
 }
 
-export function readMediaIndexPage(db: DatabaseSync, collectionId: string, kind: MediaIndexEntry['kind'], limit: number, after?: MediaIndexBoundary): MediaIndexEntry[] {
-  const query = db.prepare(`SELECT ${columns} FROM chat_media_entries WHERE collection_id=? AND kind=?
+export function readMediaIndexPage(db: DatabaseSync, collectionId: string, kind: MediaIndexEntry['kind'], limit: number, after?: MediaIndexBoundary, includeVoiceTitles = false): MediaIndexEntry[] {
+  const title = includeVoiceTitles && kind === 'voice'
+    ? ",CASE WHEN typeof(voice_title)='text' AND length(CAST(voice_title AS BLOB))<=360 THEN CAST(voice_title AS BLOB) END AS voice_title" : '';
+  const query = db.prepare(`SELECT ${columns}${title} FROM chat_media_entries WHERE collection_id=? AND kind=?
     ${after ? 'AND (created_at,sort_key)<(?,?)' : ''} ORDER BY created_at DESC,sort_key DESC LIMIT ?`);
   const rows = (after ? query.all(collectionId, kind, after.createdAt, sortKey(after.identity), limit) : query.all(collectionId, kind, limit)) as Row[];
   return rows.map(mediaEntry);

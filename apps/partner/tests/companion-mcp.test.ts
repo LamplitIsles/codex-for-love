@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -209,4 +209,56 @@ test('standalone photo favorites retain original-file and content identity check
     await writeFile(original, changed);
     assert.equal((await favorite(ids[0]!)).isError, true, 'same catalogue identity cannot silently change its original bytes');
   } finally { try { await client.close(); } finally { await rm(workspace, { recursive: true, force: true }); } }
+});
+
+test('voice titles are validated before synthesis and stay out of speech, filenames, errors and stderr', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'voice-title-'));
+  const script = fileURLToPath(new URL('../runtime/companion-mcp.ts', import.meta.url));
+  const config = join(root, 'partner.toml');
+  await writeFile(config, 'name = "test"\nprompts = { persona = "persona.md" }\nstate = "state"\n[speech.tts]\nprovider = "minimax"\nvoice = "fake-voice"\n');
+  await writeFile(join(root, 'mmx'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$HOME/calls"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --text) [ "$2" = fail ] && exit 1 ;;
+    --out) printf ID3 > "$2"; exit 0 ;;
+  esac
+  shift
+done
+exit 1
+`, { mode: 0o700 });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [script, root, config], env: { PATH: root, HOME: root }, stderr: 'pipe' });
+  let stderr = '';
+  transport.stderr?.on('data', chunk => { stderr += String(chunk); });
+  const client = new Client({ name: 'test', version: '1' });
+  const send = (title: unknown, text = 'spoken') => client.callTool({ name: 'send_voice', arguments: { text, title } });
+  try {
+    await client.connect(transport);
+    const tool = (await client.listTools()).tools.find(tool => tool.name === 'send_voice')!;
+    assert.match(JSON.stringify(tool.inputSchema), /给日后翻到这条声音的人留个题名。可以是题献、玩笑、一句没说出口的话，不必总结。想不到就留空。标题不会念出来。/);
+    const max = '🌙'.repeat(60);
+    for (const bad of [null, { title: 'private' }, 'x' + max, ...['\0','\t','\n','\r','\x1f','\x7f','\x80','\x9f','\u2028','\u2029','\u202a','\u202e','\u2066','\u2069'].map(c => 'private' + c)]) {
+      const rejected = await send(bad, 'never');
+      assert.equal(rejected.isError, true);
+      assert.doesNotMatch(JSON.stringify(rejected), /private|🌙/);
+    }
+    await assert.rejects(readFile(join(root, 'calls')), { code: 'ENOENT' });
+    let id: string | undefined;
+    for (const title of ['  private  ', '　 ', ' ' + max, undefined]) {
+      const result = await send(title);
+      assert.notEqual(result.isError, true);
+      const payload = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+      id ??= payload.audioId;
+      assert.deepEqual(payload, { kind: 'voice', audioId: id, ...(title?.trim() ? { title: title.trim() } : {}) });
+    }
+    assert.deepEqual(await readdir(join(root, '.lamplit/audio')), [`${id}.mp3`]);
+    const failed = await send('private', 'fail');
+    assert.equal(failed.isError, true);
+    assert.doesNotMatch(JSON.stringify(failed), /private/);
+    const calls = (await readFile(join(root, 'calls'), 'utf8')).trim().split('\n');
+    assert.equal(calls.length, 2);
+    assert.match(calls[0]!, /--text spoken --voice/);
+    assert.match(calls[1]!, /--text fail --voice/);
+    assert.doesNotMatch(calls.join(' ') + stderr, /private|🌙/);
+  } finally { await client.close(); await rm(root, { recursive: true, force: true }); }
 });

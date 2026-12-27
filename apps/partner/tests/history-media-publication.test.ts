@@ -42,8 +42,9 @@ test('a restarted active turn retains every persisted voice in the media directo
     const session = partner.historySession();
     await partner.historyIdle();
     await partner.close();
-    const voices = Array.from({ length: 35 }, (_, i) => ({ type: 'mcpToolCall', id: `active-voice-${i}`, server: 'companion', tool: 'send_voice', arguments: {}, status: 'completed',
-      result: { content: [{ type: 'text', text: JSON.stringify({ kind: 'voice', audioId: (i + 1).toString(16).padStart(64, '0') }) }] } }));
+    const voices = Array.from({ length: 35 }, (_, i) => ({ type: 'mcpToolCall', id: `active-voice-${i}`, server: 'companion', tool: 'send_voice', arguments: { title: 'never infer' }, status: 'completed',
+      result: { content: [{ type: 'text', text: JSON.stringify({ kind: 'voice', audioId: (i + 1).toString(16).padStart(64, '0'),
+        title: i === 0 ? undefined : i === 1 ? 'invalid\nline' : 'restored-' + i }) }] } }));
     await save([prior, { id: 'active', status: 'inProgress', startedAt: 1700000001, items: [
       { type: 'userMessage', id: 'active-user', clientId: 'active-source', content: [{ type: 'text', text: 'synthetic' }] }, ...voices,
     ] }], 'active');
@@ -74,6 +75,14 @@ test('a restarted active turn retains every persisted voice in the media directo
     assert.equal(new Set(all.map(item => item.messageId)).size, 35);
     const expected = voices.map(voice => voiceMessageId('turn:active', voice.id, JSON.parse(voice.result.content[0]!.text).audioId)).sort().reverse();
     assert.deepEqual(all.map(item => item.messageId), expected);
+    const readTitles = (cursor?: string) => partner.conversationMedia(session, 'voice', cursor, true);
+    const titled = await readTitles();
+    const restored = [...titled.items, ...(await readTitles(titled.nextCursor!)).items] as Array<{ voice: { id: string; title?: string } }>;
+    assert.equal(restored.length, 35);
+    for (const { voice } of restored) {
+      const i = parseInt(voice.id, 16) - 1;
+      assert.deepEqual(voice, i < 2 ? { id: voice.id } : { id: voice.id, title: 'restored-' + i });
+    }
     const httpOne = await fetch(`${base}/api/conversation-media?sessionId=${session}&kind=voice`);
     assert.equal(httpOne.status, 200);
     const first = await httpOne.json() as { items: Array<{ messageId: string }>; nextCursor: string };
@@ -431,8 +440,9 @@ test('one active voice item reconciles multiple paged members without rewriting 
   const f = await fixture(); f.appServer.env.FAKE_STREAM_FIXTURE = 'true';
   const partner = await f.createPartner();
   const audio = (n: number) => n.toString(16).padStart(64, '0');
+  let firstTitle = 'original';
   const item = (ids: number[]) => ({ type: 'mcpToolCall', id: 'multi-voice', server: 'companion', tool: 'send_voice', arguments: {}, status: 'completed',
-    result: { content: ids.map(n => ({ type: 'text', text: JSON.stringify({ kind: 'voice', audioId: audio(n) }) })) } });
+    result: { content: ids.map(n => ({ type: 'text', text: JSON.stringify({ kind: 'voice', audioId: audio(n), title: n === 1 ? firstTitle : 'title-' + n }) })) } });
   const originalRead = Store.prototype.voiceMembersForItem, originalWrite = Store.prototype.updateLiveMediaMembers;
   let reads = 0, removed = 0, upserted = 0;
   try {
@@ -449,6 +459,16 @@ test('one active voice item reconciles multiple paged members without rewriting 
     Store.prototype.updateLiveMediaMembers = async function (...args) { removed += args[3].remove.length; upserted += args[3].upsert.length; return originalWrite.apply(this, args); };
     await send(Array.from({ length: 12 }, (_, i) => i + 1));
     assert.equal(reads, 2); assert.equal(removed, 0); assert.equal(upserted, 0);
+    firstTitle = 'corrected';
+    await send(Array.from({ length: 12 }, (_, i) => i + 1));
+    assert.equal(upserted, 1);
+    const page = await partner.conversationMedia(partner.historySession(), 'voice', undefined, true);
+    const voices = page.items as Array<{ voice: { id: string; title: string } }>;
+    for (const { voice } of voices) {
+      const n = parseInt(voice.id, 16);
+      assert.equal(voice.title, n === 1 ? 'corrected' : 'title-' + n);
+    }
+    upserted = 0;
     reads = 0;
     await send(Array.from({ length: 12 }, (_, i) => i + 2));
     assert.equal(reads, 2); assert.equal(removed, 1); assert.equal(upserted, 1);
@@ -585,6 +605,9 @@ test('voice updates do not rewrite an unchanged photo while preserving both medi
   try {
     await partner.submit(crypto.randomUUID(), 'synthetic', [{ type: 'image', mediaType: 'image/png', name: 'synthetic.png', data: fixtureImage.toString('base64') }]);
     await eventually(async () => !!(await f.nativeState()).streamingItem);
+    // The fake can start streaming before the photo catalogue is published.
+    await partner.historyFence();
+    await partner.historyIdle();
     await eventually(async () => (await partner.conversationImages()).images.length === 1);
     const photoBefore = await partner.conversationImages();
     const albumBefore = await partner.sharedAlbum();
