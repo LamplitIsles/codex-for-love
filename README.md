@@ -763,10 +763,17 @@ messages. Missing originals remain listed; availability is a lightweight check,
 and downloads still verify integrity. Staged and unaccepted inputs and workspace
 files are excluded. Responses are private and not cacheable.
 
+For `kind=voice`, send the optional header `X-ETOS-Voice-Title: 1` to receive
+`items[].voice.title` when a valid title was sent. Untitled and older messages
+omit the field. The title belongs to that message, so two messages with the same
+audio ID can have different titles. Use the same cursors across both formats.
+The header grants no additional access. Responses vary on this header and
+remain `private, no-store`.
+
 Companion MCP's `list_conversation_media` takes `kind` and an optional `cursor`
-and returns the same bounded membership and fields. Both readers use a derived
-session-scoped view rebuilt from native history at startup; an unavailable or
-incomplete view returns an error rather than an empty page. Cursors expire on
+and returns the same bounded membership with the default fields (no titles).
+Both readers use a derived session-scoped view rebuilt from native history at
+startup. An unavailable or incomplete view returns an error. Cursors expire on
 restart. This view contains metadata only and does not register files inspected
 with native tools as conversation media. A private generation-specific lock
 keeps a stopped or failed publisher's snapshot unavailable to both readers.

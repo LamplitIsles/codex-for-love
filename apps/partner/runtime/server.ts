@@ -554,7 +554,9 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         const query = new URL(request.url!, 'http://localhost').searchParams;
         if ([...query.keys()].some(key => query.getAll(key).length !== 1)) throw new Error('Duplicate parameter');
         const input = z.object({ sessionId: z.string().min(1).max(512), kind: z.enum(['voice', 'file']), cursor: z.string().min(1).max(4096).optional() }).strict().parse(Object.fromEntries(query));
-        return humanJson(await partner.conversationMedia(input.sessionId, input.kind, input.cursor), 200, 'private, no-store');
+        const titles = input.kind === 'voice' && request.headers['x-etos-voice-title'] === '1';
+        response.appendHeader('Vary', 'X-ETOS-Voice-Title');
+        return humanJson(await partner.conversationMedia(input.sessionId, input.kind, input.cursor, titles), 200, 'private, no-store');
       }
       if (path.startsWith('/api/conversation-images/') && request.method === 'GET') {
         const id = z.string().regex(/^[a-f0-9]{64}$/u).parse(path.slice('/api/conversation-images/'.length));

@@ -80,6 +80,7 @@ import { completeAlarmOccurrence, dueAlarms, listAlarms } from './alarms.ts';
 import { conversationImageId, type ConversationImageOrigin } from './conversation-images.ts';
 import { importLegacyPhotos, readPhoto, readPhotoEntry, readPhotoPage, removeImportedPhotoSnapshot } from './photo-index.ts';
 import { createMediaPublisher, mediaKey, voiceMessageId, type MediaKind } from './conversation-media.ts';
+import { optionalVoiceTitle } from './voice-title.ts';
 import { readIndexedMediaPage } from './indexed-conversation-media.ts';
 
 type OfficialItem = Record<string, unknown>;
@@ -115,7 +116,7 @@ type TurnResult = {
   error: string | null;
   status: string;
   generatedIds: string[];
-  voiceDispatches: Array<{ id: string; itemId: string }>;
+  voiceDispatches: VoiceDispatch[];
   uiDispatches?: Array<{ itemId: string; ui: unknown }>;
   completedAt?: number;
 };
@@ -379,22 +380,28 @@ function answersFromTurn(turn: OfficialTurn | undefined): string[] {
     .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
 }
 
-function voiceDispatchesFromTurn(turn: OfficialTurn | undefined): Array<{ id: string; itemId: string }> {
-  const dispatches: Array<{ id: string; itemId: string }> = [];
+type VoiceDispatch = { id: string; itemId: string; title?: string };
+
+function voiceDispatchesFromTurn(turn: OfficialTurn | undefined): VoiceDispatch[] {
+  const dispatches: VoiceDispatch[] = [];
   for (const item of turn?.items ?? []) {
     if (item.type !== 'mcpToolCall' || item.status !== 'completed' || item.server !== 'companion' || item.tool !== 'send_voice' || typeof item.id !== 'string' || !item.id) continue;
-    const ids = new Set<string>();
+    if (record(item.result).isError === true) continue;
+    const ids = new Map<string, string | undefined>();
     const visit = (value: unknown): void => {
       if (typeof value === 'string') { try { visit(JSON.parse(value)); } catch {} }
       else if (Array.isArray(value)) value.forEach(visit);
       else if (value && typeof value === 'object') {
         const entry = value as Record<string, unknown>;
-        if (entry.kind === 'voice' && typeof entry.audioId === 'string' && /^[a-f0-9]{64}$/u.test(entry.audioId)) ids.add(entry.audioId);
-        Object.values(entry).forEach(visit);
+        if (entry.kind === 'voice' && typeof entry.audioId === 'string' && /^[a-f0-9]{64}$/u.test(entry.audioId)) {
+          ids.set(entry.audioId, ids.get(entry.audioId) ?? optionalVoiceTitle(entry.title));
+        }
+        // A title can itself look like a serialized tool result.
+        for (const [key, child] of Object.entries(entry)) if (key !== 'title') visit(child);
       }
     };
     visit(item.result);
-    for (const id of ids) dispatches.push({ id, itemId: item.id });
+    for (const [id, title] of ids) dispatches.push({ id, itemId: item.id, title });
   }
   return dispatches;
 }
@@ -800,7 +807,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
         const voices = changedItem ? voiceDispatchesFromTurn({ id: turnId, items: [changedItem] }) : result.voiceDispatches;
         const next = new Map(voices.map(voice => {
           const messageId = voiceMessageId(resultOperationId(turnId), voice.itemId, voice.id);
-          return [messageId, { kind: 'voice' as const, messageId, turnId, createdAt, audioId: voice.id, itemId: voice.itemId }] as const;
+          return [messageId, { kind: 'voice' as const, messageId, turnId, createdAt, audioId: voice.id, itemId: voice.itemId, title: voice.title }] as const;
         }));
         if (changedItem?.type === 'mcpToolCall' && changedItem.server === 'companion' && changedItem.tool === 'send_voice' && typeof changedItem.id === 'string') {
           let after = 0;
@@ -811,7 +818,10 @@ export async function createPartner(config: Config, credentials: Credentials, de
             for (const old of page) {
               const replacement = next.get(old.messageId);
               if (!replacement) remove.push({ kind: 'voice', turnId, messageId: old.messageId });
-              else { if (old.createdAt !== replacement.createdAt) entries.push(replacement); next.delete(old.messageId); }
+              else {
+                if (old.createdAt !== replacement.createdAt || old.title !== (replacement.title ?? null)) entries.push(replacement);
+                next.delete(old.messageId);
+              }
             }
             after = page.length === 8 ? page.at(-1)!.entryId : 0;
           } while (after);
@@ -3556,7 +3566,7 @@ export async function createPartner(config: Config, credentials: Credentials, de
         }
       }
       if (includeMedia) for (const voice of voiceDispatchesFromTurn({ ...turn, items })) live.push({ kind: 'voice',
-        messageId: voiceMessageId(resultOperationId(turn.id), voice.itemId, voice.id), turnId: turn.id, createdAt: anchor.created, audioId: voice.id, itemId: voice.itemId });
+        messageId: voiceMessageId(resultOperationId(turn.id), voice.itemId, voice.id), turnId: turn.id, createdAt: anchor.created, audioId: voice.id, itemId: voice.itemId, title: voice.title });
       const publisher = mediaPublisher;
       if ((photos.length || live.length) && (!publisher || mediaFaulted || storageError)) throw new Error('Media publisher unavailable');
       const media = [...(photos.length ? [{ collectionId: photoCollection, entries: photos }] : []),
@@ -3668,10 +3678,10 @@ export async function createPartner(config: Config, credentials: Credentials, de
     readDiary(name: string) { return readDiary(paths.workspaceRoot, name); },
     async diaryEntry(name: string) { const entry = await readDiary(paths.workspaceRoot, name); return entry.status === 'found' ? entry.text : entry.status === 'missing' ? undefined : 'too-large' as const; },
     async audio(id: string) { try { return await readFile(join(paths.audio, `${id}.mp3`)); } catch { return undefined; } },
-    async conversationMedia(sessionId: string, kind: MediaKind, cursor?: string) {
+    async conversationMedia(sessionId: string, kind: MediaKind, cursor?: string, includeVoiceTitles = false) {
       await eventChain; await mediaBoundaryPending; await mediaWork;
       if (!mediaReady || closing || storageError || sessionId !== threadId) throw new Error('Wrong or unavailable session');
-      const page = await readIndexedMediaPage(paths.database, join(paths.managedRoot, 'thread.json'), sessionId, kind, cursor);
+      const page = await readIndexedMediaPage(paths.database, join(paths.managedRoot, 'thread.json'), sessionId, kind, cursor, includeVoiceTitles);
       if (!mediaReady || closing || storageError || sessionId !== threadId) throw new Error('Wrong or unavailable session');
       return page;
     },

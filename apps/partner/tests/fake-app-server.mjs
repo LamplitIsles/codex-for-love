@@ -311,8 +311,9 @@ async function runTurn(turn) {
       for (let index = 0; index < count; index++) {
         const audioId = count === 1 || process.env.FAKE_VOICE_DUPLICATE === 'true' ? 'a'.repeat(64) : (index + 1).toString(16).padStart(64, '0');
         writeFileSync(join(root, 'workspace', '.lamplit', 'audio', `${audioId}.mp3`), 'ID3');
-        const content = { type: 'text', text: JSON.stringify({ kind: 'voice', audioId }) };
-        const voice = { type: 'mcpToolCall', id: `voice-${state.next++}`, server: 'companion', tool: 'send_voice', arguments: {}, status: 'completed', result: { content: process.env.FAKE_VOICE_DUPLICATE === 'true' ? [content, content] : [content] } };
+        const title = process.env.FAKE_VOICE_TITLES && JSON.parse(process.env.FAKE_VOICE_TITLES)[index];
+        const content = { type: 'text', text: JSON.stringify({ kind: 'voice', audioId, title }) };
+        const voice = { type: 'mcpToolCall', id: `voice-${state.next++}`, server: 'companion', tool: 'send_voice', arguments: process.env.FAKE_VOICE_TITLES ? { title: 'private-argument' } : {}, status: 'completed', result: { content: process.env.FAKE_VOICE_DUPLICATE === 'true' ? [content, content] : [content] } };
         turn.items.push(voice); send({ method: 'item/completed', params: { threadId: state.threadId, turnId: turn.id, completedAtMs: Date.now(), item: voice } });
       }
       while (control().holdVoiceFinal) await new Promise(resolve => setTimeout(resolve, 15));

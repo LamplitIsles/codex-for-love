@@ -325,6 +325,9 @@ export class Store {
         );
         ${mediaIndexSchema}
       `);
+      if (!this.db.prepare('PRAGMA table_info(chat_media_entries)').all().some(column => column.name === 'voice_title')) {
+        this.db.exec('ALTER TABLE chat_media_entries ADD COLUMN voice_title TEXT');
+      }
       const keetColumns = this.db.prepare('PRAGMA table_info(keet_sources)').all();
       // A pre-upgrade pending source has no proof that its native request was never sent.
       if (!keetColumns.some(column => column.name === 'dispatch_state')) this.db.exec('ALTER TABLE keet_sources ADD COLUMN dispatch_state TEXT');
@@ -530,10 +533,10 @@ export class Store {
   async voiceMembersForItem(sessionId: string, historyId: string, turnId: string, itemId: string, afterEntryId = 0) {
     if (!Number.isSafeInteger(afterEntryId) || afterEntryId < 0) throw new RangeError('Invalid voice entry cursor');
     // The turn index also satisfies the rowid ordering but walks unrelated voices.
-    return this.transaction(() => this.db.prepare(`SELECT entry_id AS entryId,message_id AS messageId,created_at AS createdAt
+    return this.transaction(() => this.db.prepare(`SELECT entry_id AS entryId,message_id AS messageId,created_at AS createdAt,voice_title AS title
       FROM chat_media_entries INDEXED BY chat_media_entries_voice_item
       WHERE collection_id=? AND owner_session=? AND turn_id=? AND kind='voice' AND native_item_id=?
-      AND entry_id>? ORDER BY entry_id LIMIT 8`).all(this.liveMediaCollection(sessionId, historyId), sessionId, turnId, itemId, afterEntryId) as Array<{ entryId: number; messageId: string; createdAt: number }>);
+      AND entry_id>? ORDER BY entry_id LIMIT 8`).all(this.liveMediaCollection(sessionId, historyId), sessionId, turnId, itemId, afterEntryId) as Array<{ entryId: number; messageId: string; createdAt: number; title: string | null }>);
   }
 
   /** Apply one observed item's membership changes without inspecting its turn's other members. */
