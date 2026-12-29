@@ -185,6 +185,26 @@ test('rename, restart, in-place revisions, replacement and rapid recreation', as
   if (real) assert.notEqual((await restarted.get(sources)).sources[0].id, source);
 });
 
+for (const old of ['a.md', 'one/a.md']) {
+  test(`read follows the document after a change of type at cached path ${old}`, async t => {
+    const { state, get, mkdir, write, path } = await fixture(t);
+    state.paths = ['root'];
+    mkdir('root/one');
+    write('root/' + old, 'original text');
+    const source = (await get(sources)).sources[0].id;
+    const [doc] = (await get(index(source))).documents;
+    renameSync(path('root/' + old), path('root/moved.txt'));
+    if (old === 'a.md') mkdir('root/a.md');
+    else {
+      rmSync(path('root/one'), { recursive: true });
+      write('root/one', 'unrelated');
+    }
+    assert.equal((await get(read(source, doc))).body, 'original text');
+    write('root/moved.txt', 'revised');
+    await get(read(source, doc), 409);
+  });
+}
+
 test('failures never disclose contents or become empty lists, links cannot escape the grant', async t => {
   const log = t.mock.method(console, 'error', () => {});
   const { state, get, mkdir, write, path } = await fixture(t);

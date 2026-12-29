@@ -5,11 +5,11 @@ import { createHash } from 'node:crypto';
 
 export class ManuscriptError extends Error {
   status: number;
-  missing: boolean;
-  constructor(status: number, missing = false) {
+  staleLocation: boolean;
+  constructor(status: number, staleLocation = false) {
     super('Manuscripts unavailable');
     this.status = status;
-    this.missing = missing;
+    this.staleLocation = staleLocation;
   }
 }
 
@@ -53,14 +53,16 @@ export function pin(workspace: string, root?: number, path?: string, directory =
     'void *', how, 'size_t', how.byteLength) as number;
   if (fd < 0) {
     const errno = koffi.errno();
-    throw new ManuscriptError(errno === 40 || errno === 18 ? 403 : 503, errno === 2);
+    const { ELOOP, EXDEV, ENOENT, ENOTDIR } = koffi.os.errno;
+    throw new ManuscriptError(errno === ELOOP || errno === EXDEV ? 403 : 503, errno === ENOENT || errno === ENOTDIR);
   }
   try {
     const proc = `/proc/self/fd/${fd}`;
     const expected = path ? join(workspace, path) : workspace;
     const stat = fstatSync(fd, { bigint: true });
-    if ((directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n)
-      || !readlinkSync(proc, { encoding: 'buffer' }).equals(Buffer.from(expected))) throw new ManuscriptError(403);
+    if (!readlinkSync(proc, { encoding: 'buffer' }).equals(Buffer.from(expected))) throw new ManuscriptError(403);
+    if (!directory && stat.isDirectory()) throw new ManuscriptError(403, true);
+    if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) throw new ManuscriptError(403);
     const key = digest(String(stat.birthtimeNs), manuscriptIdentity.generation(fd));
     return { fd, proc, key, size: stat.size, stamp: `${key}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}`,
       close: () => closeSync(fd) };

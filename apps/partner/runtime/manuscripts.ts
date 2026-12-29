@@ -68,10 +68,17 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
     check();
     if (inspect(workspace, root, source.path).stamp !== sourceStamp.stamp) fail(503);
   };
-  async function document(path: string) {
+  async function document(path: string, hinted = false) {
     checkSource();
     const relative = source.path + '/' + path;
-    const file = pin(workspace, root, relative, false);
+    // Only the initial lookup of a hint can miss. Once pinned, a change
+    // during reading or verification must fail the entire operation.
+    let file;
+    try { file = pin(workspace, root, relative, false); }
+    catch (error) {
+      if (hinted && error instanceof ManuscriptError && error.staleLocation) return;
+      throw error;
+    }
     try {
       const id = identity(sourceId, file.key);
       if (documentId && documentId !== id) return;
@@ -95,12 +102,8 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
   // generation. A rename or restart falls back to a metadata-only search.
   const hint = hints.get(sourceId + ':' + documentId);
   if (hint) {
-    try {
-      const found = await document(hint);
-      if (found) return found;
-    } catch (error) {
-      if (!(error instanceof ManuscriptError && error.missing)) throw error;
-    }
+    const found = await document(hint, true);
+    if (found) return found;
   }
   const pending = [''];
   while (pending.length) {
