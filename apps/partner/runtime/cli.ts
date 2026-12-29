@@ -4,7 +4,7 @@ import { readStickerDirectory } from './sticker-import.ts';
 import { randomBytes } from 'node:crypto';
 import { open, rename, access, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { loadConfig, loadCredentials } from './config.ts';
+import { loadConfig, loadCredentials, manuscriptAccess } from './config.ts';
 import { createPartner } from './partner.ts';
 import { createWebServer } from './server.ts';
 import { createConversationSearch } from './conversation-search.ts';
@@ -103,7 +103,7 @@ if (command === 'pair') {
   try { partner = await createPartner(config, credentials); } catch (error) { auth.close(); throw error; }
   let app: ReturnType<typeof createWebServer>;
   const chatSync = createChatSyncController(partner, config.state, fileURLToPath(new URL('../bin/s2', import.meta.url)));
-  try { app = createWebServer(partner, assets, { auth, keetReceiver: credentials.keet_receiver, conversationSearch: createConversationSearch({ workspace: config.workspace! }), chatSync }); }
+  try { app = createWebServer(partner, assets, { auth, manuscripts: manuscriptAccess(config), keetReceiver: credentials.keet_receiver, conversationSearch: createConversationSearch({ workspace: config.workspace! }), chatSync }); }
   catch (error) { auth.close(); await chatSync.close?.(); await partner.close(); throw error; }
   app.server.on('error', async (error) => { console.error(error.message); await app.close(); process.exitCode = 1; });
   app.server.listen(config.port, config.listen_host, () => console.log(`Companion: ${auth.origin}`));

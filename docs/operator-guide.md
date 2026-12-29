@@ -165,6 +165,48 @@ resolved relative to the configuration file. Use a fresh workspace for a new
 conversation. In an existing workspace, CFL resumes the Codex thread recorded
 in `.lamplit/thread.json`.
 
+## Offline manuscripts
+
+Only grant directories whose contents may be saved offline. Use the optional
+`[manuscripts]` table and `offline_sources` string array in the running Partner's
+TOML as shown in the [README](../README.md#optional-offline-manuscripts).
+Keep the configuration under administrator control. Edit it atomically.
+The next request picks up additions, renames and removals. A missing table
+or empty array disables access. A missing file, malformed configuration or
+changed workspace prevents delivery. Restart Partner to change workspaces.
+
+- List up to 128 unique directories relative to the workspace. Use literal
+  slash-separated names, including spaces or Unicode. Source paths and
+  document paths relative to their source allow up to 512 characters each.
+  Empty or dot-prefixed segments, backslashes, colons and controls are forbidden.
+- Each listed directory is independently selectable. A parent includes all its
+  descendants recursively, even after you remove a separate child grant.
+  Keep drafts and private data outside every granted tree. Revocation stops
+  future reads. Copies already saved by the client remain after unbinding.
+- Regular `.md` and `.txt` files qualify regardless of extension case.
+  Hidden entries, empty or whitespace-only files and unrelated regular files
+  are omitted. Invalid UTF-8, unsafe paths, links and I/O errors fail the
+  affected operation. Avoid symbolic links, hard links and nested mounts.
+- The index sorts source-relative paths with English numeric collation,
+  breaking ties by UTF-16 code unit order. A source index holds up to 2,000
+  documents. Each body allows 524,288 UTF-8 bytes. Serialized JSON is limited
+  to 4 MiB. Limit errors reject the response in full (413). Allow up to four
+  simultaneous operations and 8,192 tracked subdirectories and candidate files
+  per scan. Resource exhaustion returns 503.
+- Linux x64 needs `openat2`, `/proc/self/fd` and a filesystem that supplies
+  generation-aware `name_to_handle_at` handles. Some containers lack these
+  capabilities. Enabled requests then fail closed (503). Within a session
+  and source, renaming or editing in place preserves identity. Update the
+  grant when renaming the source itself. Replacing a file, including an
+  editor's save-by-rename, creates a new identity. Changed bytes produce a
+  new revision. A stale revision on the same document returns 409.
+
+The signed-in, same-origin GET routes under `/api/manuscripts/` are `sources`
+with `sessionId`, `index` with `sessionId` and `sourceId`, and `read` with both
+plus `documentId` and `revision`. Use only the returned IDs and revision.
+There is no client grant or write endpoint. Never interpret a failed request
+as an empty index or a deletion instruction.
+
 ## Optional Keet ingress
 
 Keet is optional for each Partner. Configure the local KFA MCP endpoint as a

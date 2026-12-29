@@ -3,7 +3,7 @@ import { digest, inspect, ManuscriptError, pin } from './manuscript-files.ts';
 
 export type ManuscriptAccess = {
   workspace: string;
-  sources: () => Promise<readonly string[]>;
+  sources: () => Promise<{ paths: readonly string[]; current: () => boolean }>;
 };
 type Stamps = Map<string, { stamp: string; directory: boolean }>;
 type Source = { id: string; path: string };
@@ -146,7 +146,7 @@ export function createManuscripts(access?: ManuscriptAccess) {
   if (access) {
     try { workspaceKey = inspect(access.workspace).key; } catch { /* capability unavailable */ }
   }
-  return async (route: string, query: URLSearchParams, current: () => string | undefined, send: (json: string) => void) => {
+  return async (route: string, query: URLSearchParams, current: () => string | undefined, send: (json: string, verify: () => void) => void) => {
     const input = parseQuery(route, query);
     const check = () => { if (current() !== input.sessionId) fail(403); };
     check();
@@ -155,7 +155,7 @@ export function createManuscripts(access?: ManuscriptAccess) {
     active++;
     try {
       const { workspace } = access;
-      const paths = await access.sources();
+      const { paths } = await access.sources();
       if (!paths.length) fail(404);
       const root = pin(workspace);
       try {
@@ -170,15 +170,19 @@ export function createManuscripts(access?: ManuscriptAccess) {
         const json = JSON.stringify(result);
         if (Buffer.byteLength(json) > 4 * 1024 * 1024) fail(413);
         const fresh = await access.sources();
-        check();
-        if (inspect(workspace).key !== root.key
-          || JSON.stringify(list(workspace, root.fd, scope, fresh)) !== JSON.stringify(sources)) fail(403);
-        for (const [path, { stamp, directory }] of stamps) {
-          if (inspect(workspace, root.fd, path, directory).stamp !== stamp) fail(503);
-        }
-        if (source && inspect(workspace, root.fd, source.path).stamp !== stamps.get(source.path)?.stamp) fail(503);
-        check();
-        send(json);
+        // The HTTP layer checks login before calling this final synchronous
+        // guard. No asynchronous work may separate it from response.end().
+        send(json, () => {
+          check();
+          if (inspect(workspace).key !== root.key
+            || JSON.stringify(list(workspace, root.fd, scope, fresh.paths)) !== JSON.stringify(sources)) fail(403);
+          for (const [path, { stamp, directory }] of stamps) {
+            if (inspect(workspace, root.fd, path, directory).stamp !== stamp) fail(503);
+          }
+          if (source && inspect(workspace, root.fd, source.path).stamp !== stamps.get(source.path)?.stamp) fail(503);
+          if (!fresh.current()) fail(403);
+          check();
+        });
       } finally { root.close(); }
     } finally { active--; }
   };

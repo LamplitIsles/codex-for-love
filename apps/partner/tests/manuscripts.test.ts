@@ -3,6 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { fstatSync, linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { loadConfig, manuscriptAccess } from '../runtime/config.ts';
 import { createWebServer } from '../runtime/server.ts';
 import { inspect, manuscriptIdentity } from '../runtime/manuscript-files.ts';
 import type { Partner } from '../runtime/partner.ts';
@@ -37,20 +38,27 @@ async function fixture(t: TestContext, unavailable = false) {
   }
   const state = {
     paths: [] as string[], signedIn: true, session: 'test-1', signal: new AbortController(),
-    beforeReturn: undefined as (() => void) | undefined, calls: 0,
+    beforeReturn: undefined as (() => void) | undefined, beforeSend: undefined as (() => void) | undefined, calls: 0,
   };
   const partner = {
     historySession: () => state.session, historySignal: () => state.signal.signal, close() {},
   } as unknown as Partner;
   const auth = {
-    authorize: () => state.signedIn,
+    authorize: () => {
+      if (state.calls === 2 && state.beforeSend) {
+        const run = state.beforeSend;
+        state.beforeSend = undefined;
+        run();
+      }
+      return state.signedIn;
+    },
     sameOrigin: () => false,
     close() {},
   } as unknown as AuthStore;
-  async function serve() {
+  async function serve(access?: ReturnType<typeof manuscriptAccess>) {
     const app = createWebServer(partner, dir, { auth, manuscripts: { workspace, sources: async () => {
       if (++state.calls === 2) state.beforeReturn?.();
-      return state.paths;
+      return access ? access.sources() : { paths: state.paths, current: () => true };
     } } });
     app.server.listen(0, '127.0.0.1');
     await once(app.server, 'listening');
@@ -62,7 +70,7 @@ async function fixture(t: TestContext, unavailable = false) {
       async get(route: string, status = 200, options: RequestInit = {}) {
         state.calls = 0;
         const response = await fetch(`http://127.0.0.1:${address.port}/api/manuscripts/${route}`, { redirect: 'error', ...options });
-        assert.equal(response.status, status, route);
+        assert.equal(response.status, status, route.split('?')[0]);
         assert.equal(response.headers.get('cache-control'), 'no-store');
         const text = await response.text();
         if (options.method === 'HEAD') return assert.equal(text, '');
@@ -238,6 +246,12 @@ test('recheck grants, login, session and directory/file bindings at delivery', a
     rmSync(path('文稿'), { recursive: true });
     renameSync(path('old'), path('文稿'));
   }
+  state.beforeReturn = undefined;
+  state.beforeSend = () => { renameSync(path('文稿'), path('old')); mkdir('文稿'); };
+  await get(read(id, doc), 403);
+  state.beforeSend = undefined;
+  rmSync(path('文稿'), { recursive: true });
+  renameSync(path('old'), path('文稿'));
   state.beforeReturn = () => { renameSync(path('文稿/卷'), path('elsewhere')); mkdir('文稿/卷'); };
   await get(read(id, doc), 503);
   state.beforeReturn = () => { renameSync(workspace, workspace + '-old'); mkdir('文稿'); };
@@ -282,4 +296,67 @@ test('source, path, UTF-8 body, document and serialized JSON bounds reject the e
   await get(index(id));
   write(deep + '/00000.md', 'sample');
   await get(index(id), 413);
+});
+
+test('one running Partner reloads only live offline grants from TOML and rejects stale snapshots', async t => {
+  const { dir, mkdir, write, serve, close, state } = await fixture(t);
+  await close();
+  const file = join(dir, 'partner.toml');
+  const base = 'name="Example"\nworkspace="home"\nprompts.persona="persona.md"\n';
+  const configure = (paths?: string[]) => writeFileSync(file, base + (paths
+    ? '[manuscripts]\noffline_sources = ' + JSON.stringify(paths) + '\n' : ''));
+  configure();
+  const config = await loadConfig(file);
+  assert.equal(config.manuscripts, undefined);
+  const { get } = await serve(manuscriptAccess(config));
+  const parent = '纸城', child = '纸城/夜航', other = 'Archive/Vol 2';
+  mkdir(child); mkdir(other);
+  write(child + '/页.md', 'one');
+  write(other + '/page.txt', 'two');
+  await get(sources, 404);
+  configure([parent, child, other]);
+  assert.deepEqual((await loadConfig(file)).manuscripts?.offline_sources, [parent, child, other]);
+  const [a, b, c] = (await get(sources)).sources;
+  assert.deepEqual([a.path, b.path, c.path], [parent, child, other]);
+  const first = (await get(index(a.id))).documents[0];
+  const nested = (await get(index(b.id))).documents[0];
+  const second = (await get(index(c.id))).documents[0];
+  assert.equal((await get(read(b.id, nested))).body, 'one');
+  configure([parent]);
+  await get(index(b.id), 404);
+  await get(read(b.id, nested), 404);
+  assert.equal((await get(read(a.id, first))).body, 'one');
+  const moved = 'Archive/新 卷';
+  renameSync(join(dir, 'home', other), join(dir, 'home', moved));
+  configure([moved]);
+  assert.deepEqual((await get(sources)).sources, [{ ...c, path: moved }]);
+  await get(read(a.id, first), 404);
+  assert.equal((await get(read(c.id, second))).body, 'two');
+  for (const route of [sources, index(c.id), read(c.id, second)]) {
+    configure([moved]);
+    state.beforeReturn = () => configure([]);
+    await get(route, 404);
+    state.beforeReturn = undefined;
+    configure([moved]);
+    state.beforeSend = () => configure(['Archive/旧 卷']);
+    await get(route, 403);
+    state.beforeSend = undefined;
+  }
+  for (const disabled of [[], undefined]) {
+    configure(disabled);
+    for (const route of [sources, index(c.id), read(c.id, second)]) await get(route, 404);
+  }
+  for (const invalid of ['offline_sources=["private"', 'offline_sources="private"', '"private"=1']) {
+    writeFileSync(file, base + '[manuscripts]\n' + invalid);
+    await assert.rejects(loadConfig(file), error => !String(error).includes('private'));
+    await get(sources, 503);
+    await get(read(c.id, second), 503);
+  }
+  writeFileSync(file, base.replace('"home"', '"different"') + '[manuscripts]\noffline_sources=["纸城"]');
+  await get(sources, 503);
+  await get(index(a.id), 503);
+  unlinkSync(file);
+  await get(sources, 503);
+  configure([moved]);
+  await get(read(c.id, second));
 });
