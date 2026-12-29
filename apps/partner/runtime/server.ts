@@ -5,6 +5,8 @@ import { BarkSettingsError } from './bark.ts';
 import { ModelPreferenceError } from './model-preference.ts';
 import { APPEARANCE_PATH, WORKSPACE_IMAGE_PATH } from '@lamplit/contracts';
 import { imageHttp, stickerHttp } from '@lamplit/contracts/server';
+import { createManuscripts, type ManuscriptAccess } from './manuscripts.ts';
+import { ManuscriptError } from './manuscript-files.ts';
 import { createChatSocket } from './chat.ts';
 import { rangeOf, sendWorkspaceMedia } from './workspace-media-http.ts';
 import { InvalidImageInput } from './images.ts';
@@ -51,7 +53,8 @@ function json(response: ServerResponse, value: unknown, status = 200, cacheContr
   response.writeHead(status, { 'content-type': 'application/json', 'cache-control': cacheControl });
   response.end(JSON.stringify(value));
 }
-export function createWebServer(partner: Partner, assets: string, options: { auth: AuthStore; keetReceiver?: string; conversationSearch?: ConversationSearch; chatSync?: ChatSyncProxy }) {
+export function createWebServer(partner: Partner, assets: string, options: { auth: AuthStore; manuscripts?: ManuscriptAccess; keetReceiver?: string; conversationSearch?: ConversationSearch; chatSync?: ChatSyncProxy }) {
+  const manuscripts = createManuscripts(options.manuscripts);
   const serve = sirv(assets, {
     single: false,
     setHeaders(response, pathname) {
@@ -162,6 +165,23 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         if ((request.method !== 'GET' && request.method !== 'HEAD') || request.headers.origin || request.headers['sec-fetch-site'] === 'cross-site') {
           if (!options.auth.sameOrigin(request)) return json(response, { error: { code: 'forbidden_origin', message: 'Open the configured site origin and try again.' } }, 403);
         }
+      }
+      if (path.startsWith('/api/manuscripts/')) {
+        if (request.method !== 'GET') return humanJson({ error: 'Method not allowed' }, 405);
+        try {
+          const signal = partner.historySignal();
+          const current = () => signal.aborted || response.destroyed ? undefined : partner.historySession();
+          await manuscripts(path.slice('/api/manuscripts/'.length), new URL(request.url!, 'http://localhost').searchParams, current, (data, verify) => {
+            if (!stillAuthorized(request)) return unauthorized();
+            verify();
+            if (!stillAuthorized(request)) return unauthorized();
+            response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+            response.end(data);
+          });
+        } catch (error) {
+          humanJson({ error: 'Manuscripts unavailable' }, error instanceof ManuscriptError ? error.status : 503);
+        }
+        return;
       }
       if (path === '/api/chat/sync' && options.chatSync) {
         await pullChatSync(request, response, options.chatSync, () => stillAuthorized(request), valid => {

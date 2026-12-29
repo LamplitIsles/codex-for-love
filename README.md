@@ -418,6 +418,25 @@ definition never rewrites an admitted message. The Partner service must be
 running to deliver an alarm on time. Browser notifications use the existing
 generic completion notice when an open background Companion page has permission.
 
+### Optional offline manuscripts
+
+Partner exposes no manuscript directories by default. To allow ETOS to keep
+offline copies, add dedicated workspace-relative directories to the Partner TOML.
+These are fictional examples.
+
+```toml
+[manuscripts]
+offline_sources = ["纸城/夜航", "Archive/Vol 2"]
+```
+
+Every eligible Markdown or text file underneath becomes available automatically.
+Keep drafts outside these trees. Changes apply on the next request without a
+restart. Remove the table or set `offline_sources = []` to disable access.
+Removing a nested source leaves any parent grant in effect. Revoking access
+or unbinding a source leaves existing offline copies intact.
+See the [operator guide](docs/operator-guide.md#offline-manuscripts) for
+filesystem requirements, identity rules and limits.
+
 ### Optional local pet
 
 The animated companion pet is disabled by default. To enable it, add this to the Partner TOML and restart Partner:

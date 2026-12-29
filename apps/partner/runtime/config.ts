@@ -1,5 +1,5 @@
 import { open, readFile } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { parse } from 'smol-toml';
@@ -64,6 +64,7 @@ const schema = z.object({
     trigger_aliases: keetNames.optional(),
   }).strict().optional(),
   post: z.object({ endpoint: z.string().min(1), agent_id: z.string().min(1).max(256) }).strict().optional(),
+  manuscripts: z.object({ offline_sources: z.array(z.string()).optional() }).strict().optional(),
   pet: z.object({ enabled: z.boolean().default(false) }).strict().default({ enabled: false }),
 }).strict().superRefine((config, context) => {
   if (config.prompts.compaction && !config.codex.local_compaction) {
@@ -74,7 +75,23 @@ const schema = z.object({
 export type Config = z.infer<typeof schema> & { configPath?: string };
 
 export async function loadConfig(path: string): Promise<Config> {
-  const config = schema.parse(parse(await readFile(path, 'utf8')));
+  let bytes: Buffer;
+  try { bytes = await readFile(path); }
+  catch { throw new Error('Partner configuration unavailable'); }
+  return parseConfig(path, bytes);
+}
+
+function parseConfig(path: string, bytes: Buffer): Config {
+  // TOML diagnostics may include the entire offending line. Never propagate it.
+  let raw;
+  try { raw = parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+  catch { throw new Error('Invalid Partner TOML'); }
+  const result = schema.safeParse(raw);
+  if (!result.success) {
+    if (result.error.issues.some(issue => issue.path[0] === 'manuscripts')) throw new Error('Invalid manuscripts configuration');
+    throw result.error;
+  }
+  const config = result.data;
   const base = dirname(resolve(path));
   return {
     ...config,
@@ -106,6 +123,39 @@ export async function loadConfig(path: string): Promise<Config> {
       trigger_aliases: config.keet.trigger_aliases ?? [],
     } : undefined,
   };
+}
+
+// Reparse only the TOML. Do not reload credentials, launch services or
+// transfer a new workspace's grants to the running Partner.
+export function manuscriptAccess(config: Config) {
+  const { configPath, workspace } = config;
+  if (!configPath || !workspace) return undefined;
+  return { workspace, async sources() {
+    const file = await open(configPath, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile()) throw new Error('Configuration unavailable');
+      const bytes = await file.readFile();
+      const fresh = parseConfig(configPath, bytes);
+      if (fresh.workspace !== workspace) throw new Error('Workspace changed');
+      return {
+        paths: fresh.manuscripts?.offline_sources ?? [],
+        current: () => unchanged(configPath, bytes),
+      };
+    } finally { await file.close(); }
+  } };
+}
+
+// Last, synchronous delivery check. Timestamp and inode alone can repeat
+// during a fast edit. Read at most the length of the approved snapshot.
+function unchanged(path: string, bytes: Buffer) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size !== bytes.length) return false;
+    const now = Buffer.alloc(bytes.length);
+    return readSync(fd, now) === bytes.length && now.equals(bytes);
+  } finally { closeSync(fd); }
 }
 
 function keetEndpoint(value: string): string {

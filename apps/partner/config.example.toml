@@ -43,6 +43,11 @@ context_round_limit = 10
 # socket_path = "./run/codex.sock" # Optional; private instance-only directory, relative to this TOML.
 # home = "/path/to/a/Codex-home" # omit to use the existing Codex login
 
+# Optional recursive grants for offline copies. Keep drafts outside these trees.
+# Fictional examples only. Changes apply on the next request.
+#[manuscripts]
+#offline_sources = ["纸城/夜航", "Archive/Vol 2"]
+
 # Optional browser pet. Disabled by default; restart Partner after changing it.
 #[pet]
 #enabled = true
