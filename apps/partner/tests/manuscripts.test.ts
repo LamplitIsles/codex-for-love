@@ -37,7 +37,7 @@ async function fixture(t: TestContext, unavailable = false) {
     }
   }
   const state = {
-    paths: [] as string[], signedIn: true, session: 'test-1', signal: new AbortController(),
+    paths: [] as string[], signedIn: true, expireDuringVerify: false, session: 'test-1', signal: new AbortController(),
     beforeReturn: undefined as (() => void) | undefined, beforeSend: undefined as (() => void) | undefined, calls: 0,
   };
   const partner = {
@@ -58,7 +58,10 @@ async function fixture(t: TestContext, unavailable = false) {
   async function serve(access?: ReturnType<typeof manuscriptAccess>) {
     const app = createWebServer(partner, dir, { auth, manuscripts: { workspace, sources: async () => {
       if (++state.calls === 2) state.beforeReturn?.();
-      return access ? access.sources() : { paths: state.paths, current: () => true };
+      return access ? access.sources() : { paths: state.paths, current: () => {
+        if (state.expireDuringVerify) state.signedIn = false;
+        return true;
+      } };
     } } });
     app.server.listen(0, '127.0.0.1');
     await once(app.server, 'listening');
@@ -278,6 +281,33 @@ test('recheck grants, login, session and directory/file bindings at delivery', a
   await get(sources, 403);
   state.beforeReturn = undefined;
   await get(sources, 503);
+});
+
+test('login expiry during final verification blocks every response', async t => {
+  const { state, get, mkdir, write } = await fixture(t);
+  state.paths = ['文稿'];
+  mkdir('文稿');
+  write('文稿/a.md', 'secret');
+  const id = (await get(sources)).sources[0].id;
+  const [doc] = (await get(index(id))).documents;
+  state.expireDuringVerify = true;
+  for (const route of [sources, index(id), read(id, doc)]) {
+    await t.test(route.split('?')[0], async () => {
+      state.signedIn = true;
+      await get(route, 401);
+    });
+  }
+});
+
+test('scan budget counts directories and candidates together and rejects overflow in full', async t => {
+  const { state, get, mkdir, write } = await fixture(t);
+  state.paths = ['root'];
+  for (let i = 0; i < 8191; i++) mkdir('root/' + i);
+  write('root/a.md', 'secret');
+  const id = (await get(sources)).sources[0].id;
+  assert.equal((await get(index(id))).documents.length, 1);
+  write('root/blank.txt', '');
+  await get(index(id), 413);
 });
 
 test('source, path, UTF-8 body, document and serialized JSON bounds reject the entire result', async t => {

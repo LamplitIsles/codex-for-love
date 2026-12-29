@@ -124,7 +124,7 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
         const path = prefix ? prefix + '/' + name : name;
         validate(path);
         // Bound pending paths and verification metadata, including blank drafts.
-        if (++count > 8192) fail(503);
+        if (++count > 8192) fail(413);
         if (entry.isDirectory()) {
           pending.push(path);
         } else {

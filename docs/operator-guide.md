@@ -190,9 +190,10 @@ changed workspace prevents delivery. Restart Partner to change workspaces.
 - The index sorts source-relative paths with English numeric collation,
   breaking ties by UTF-16 code unit order. A source index holds up to 2,000
   documents. Each body allows 524,288 UTF-8 bytes. Serialized JSON is limited
-  to 4 MiB. Limit errors reject the response in full (413). Allow up to four
-  simultaneous operations and 8,192 tracked subdirectories and candidate files
-  per scan. Resource exhaustion returns 503.
+  to 4 MiB. Each scan may track up to 8,192 subdirectories and candidate
+  files combined, including blank candidates. Exceeding any of these limits
+  rejects the entire response (413). If four operations are already running,
+  additional requests receive 503.
 - Linux x64 needs `openat2`, `/proc/self/fd` and a filesystem that supplies
   generation-aware `name_to_handle_at` handles. Some containers lack these
   capabilities. Enabled requests then fail closed (503). Within a session

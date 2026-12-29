@@ -174,6 +174,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
           await manuscripts(path.slice('/api/manuscripts/'.length), new URL(request.url!, 'http://localhost').searchParams, current, (data, verify) => {
             if (!stillAuthorized(request)) return unauthorized();
             verify();
+            if (!stillAuthorized(request)) return unauthorized();
             response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
             response.end(data);
           });
