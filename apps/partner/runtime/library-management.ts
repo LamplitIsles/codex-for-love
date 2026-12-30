@@ -21,8 +21,8 @@ function publicGrant(grant: Grant) {
     actions: editable ? ['rename', 'relocate', 'replace', 'revoke'] : [] };
 }
 
-function covering(view: LibraryView, path: string, omit?: string) {
-  return [...new Set(view.grants.filter(g => g.grantId !== omit && g.state === 'active' &&
+function covering(grants: Grant[], path: string, omit?: string) {
+  return [...new Set(grants.filter(g => g.grantId !== omit && g.state === 'active' &&
     within(g.path, path)).map(g => g.sourceId))];
 }
 
@@ -88,9 +88,8 @@ export function createManagement() {
         ({ sourceId, path, displayName, offlineAllowed: true })), nextCursor });
     }
     if (!roots.length) fail(403);
+    const listed = read ? grants : grants.filter(g => g.rootId);
     if (route === 'grants') {
-      // A management-only token has no general TOML discovery permission.
-      const listed = read ? grants : grants.filter(g => g.rootId);
       const { entries, nextCursor } = page(listed, input, listContext);
       return success({ grants: entries.map(publicGrant), nextCursor });
     }
@@ -145,9 +144,17 @@ export function createManagement() {
       view.beforeCommit(() => { if (directoryKey(workspace, fd, path) !== key) fail(409); });
       const { id, expires } = remember('selection', root, path, key);
       return success({ selectionId: id, expiresAt: new Date(expires).toISOString(), canonicalPath: path,
-        recursive: true, offlineAllowed: true, coveredBy: covering(view, path) });
+        recursive: true, offlineAllowed: true, coveredBy: covering(listed, path) });
     }
-    return operation(view, input, () => recall('selection', input.selectionId!));
+    const result = operation(view, input, () => recall('selection', input.selectionId!));
+    // Keep the complete fact of coverage in the receipt. Apply the caller's
+    // current discovery permission equally to first delivery, retry and lookup.
+    const { body } = result;
+    if (Array.isArray(body.coveredBy)) {
+      const visible = new Set(listed.filter(g => g.state === 'active' && g.grantId !== body.grantId).map(g => g.sourceId));
+      return { ...result, body: { ...body, coveredBy: body.coveredBy.filter(id => visible.has(id)) } };
+    }
+    return result;
   };
 }
 
@@ -177,7 +184,7 @@ function operation(view: LibraryView, input: Input, select: () => { root: Root; 
     .run(workspaceId, actorId, old!.grantId);
   let body: Record<string, unknown>;
   if (route === 'revoke') {
-    const coveredBy = covering(view, old!.path, grantId);
+    const coveredBy = covering(grants, old!.path, grantId);
     remove();
     body = { operationId, grantId, sourceId: old!.sourceId, state: 'revoked', stillCovered: !!coveredBy.length, coveredBy };
   } else {

@@ -252,6 +252,12 @@ filesystem requirements above apply. Local administrators and processes with
 the same host permissions remain trusted. No Agent or client can write this
 policy through the library API. This feature does not grant gift permissions.
 
+The policy file lists all delegations in this state directory. If several
+workspaces use the same state, retain each workspace's entries when editing.
+Switching workspaces preserves unchanged grants. Requests check directory
+identity only in the current workspace. Removing or changing another workspace's
+entry in the shared policy retires that binding even before switching back.
+
 To withdraw, atomically publish the remaining roots. Make a request and confirm
 the change. Once observed, removal, policy changes (including role changes),
 missing roots and directory replacement permanently retire the old binding.
@@ -342,6 +348,12 @@ Idempotency-Key: op1
 ```json
 {"version":1,"operationId":"op1","grantId":"g1","sourceId":"s1","path":"纸城/来稿/第一辑","displayName":"窗边来稿","state":"active","etag":"\"v1\""}
 ```
+
+On check, revoke, operation lookup and same-key retries, `coveredBy` includes
+only source IDs visible to the current token. A management-only token can see
+dynamic grants. Add `cfl` to see TOML grants as well. Revocation records actual
+coverage at commit, so `stillCovered` can be true with an empty `coveredBy`
+array. Changing scopes can change which IDs appear in the same saved receipt.
 
 Folder and selection IDs expire after five minutes or earlier on eviction,
 restart or policy change. Recheck before submitting. Generate a unique

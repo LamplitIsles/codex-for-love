@@ -92,7 +92,7 @@ function policies(state: string, workspace: string, workspaceId: string, snapsho
     paths.add(key);
     if (root.workspaceId === workspaceId && reserved.some(p => within(root.path, p) || within(p, root.path))) fail();
   }
-  return roots.filter(root => root.workspaceId === workspaceId);
+  return roots;
 }
 
 export function directoryKey(workspace: string, fd: number, path: string) {
@@ -170,7 +170,8 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
 
   // A binding is permanent. Even a rejected request must commit observed withdrawals.
   function reconcile(db: DatabaseSync, root: Directory, snapshot: Snapshot) {
-    const configured = policies(state, workspace, workspaceId, snapshot);
+    const all = policies(state, workspace, workspaceId, snapshot);
+    const configured = all.filter(item => item.workspaceId === workspaceId);
     const observed = configured.map(item => ({ item, key: directoryKey(workspace, root.fd, item.path) }));
     for (const { item, key } of observed) {
       db.prepare(`INSERT INTO library_roots(workspace_id,root_id,policy_key,directory_key) VALUES(?,?,?,?)
@@ -179,14 +180,17 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
     const roots: Root[] = [];
     const active = db.prepare('SELECT * FROM library_roots WHERE retired=0').all() as Binding[];
     for (const binding of active) {
-      const match = observed.find(({ item }) => item.rootId === binding.root_id);
-      if (binding.workspace_id !== workspaceId || !match?.key || match.key !== binding.directory_key ||
-        hash(match.item) !== binding.policy_key) {
+      // The file is authoritative for every workspace. Only the local
+      // descriptor can establish a local directory's identity.
+      const item = all.find(p => p.workspaceId === binding.workspace_id && p.rootId === binding.root_id);
+      const unchanged = item && hash(item) === binding.policy_key;
+      if (unchanged && binding.workspace_id !== workspaceId) continue;
+      const key = observed.find(entry => entry.item === item)?.key;
+      if (!unchanged || !key || key !== binding.directory_key) {
         db.prepare('UPDATE library_roots SET retired=1 WHERE workspace_id=? AND root_id=?').run(binding.workspace_id, binding.root_id);
         db.prepare('DELETE FROM library_grants WHERE workspace_id=? AND root_id=?').run(binding.workspace_id, binding.root_id);
         continue;
       }
-      const { item, key } = match;
       if (item.managerIds.includes(owner.actorId)) roots.push({ ...item, key,
         canGrant: item.allowOffline && item.readerIds.includes(owner.actorId) });
     }

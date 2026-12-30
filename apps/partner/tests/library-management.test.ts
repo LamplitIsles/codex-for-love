@@ -540,3 +540,80 @@ test('revoked login at commit rolls back and short selections expire without alt
   await post(grants, fields, { status: 409, key: 'expired' });
   assert.equal((await v1()).sources.length, 1);
 });
+
+test('shared state preserves independent workspace bindings and observes foreign withdrawals and changes', async t => {
+  const { root, file, toml, path, restart, get, policy, create, v1 } = await fixture(t);
+  toml([]);
+  const original = readFileSync(file, 'utf8');
+  mkdirSync(path('../second/独有/乙'), { recursive: true });
+  const switchTo = async (second: boolean) => {
+    writeFileSync(file, second ? original.replace('workspace=".."', 'workspace="../../second"') : original);
+    await restart();
+    return get('capabilities');
+  };
+  const second = await switchTo(true);
+  assert.notEqual(second.workspaceId, root.workspaceId);
+  const b = { ...root, workspaceId: second.workspaceId, rootId: 'b', path: '独有' };
+  await switchTo(false);
+  policy([root, b]);
+  const aGrant = await create(root.path + '/冬', { key: 'same' });
+  await switchTo(true);
+  await get('operations/same', { status: 404 });
+  const bGrant = await create(b.path + '/乙', { key: 'same' });
+  const verify = async (grant: typeof aGrant) => {
+    assert.deepEqual((await get(grants)).grants.map((g: { grantId: string }) => g.grantId), [grant.grantId]);
+    assert.deepEqual((await v1()).sources, [{ id: grant.sourceId, path: grant.path }]);
+    assert.deepEqual(await get('operations/same'), grant);
+  };
+  await switchTo(false);
+  await verify(aGrant);
+  await switchTo(true);
+  await verify(bGrant);
+  policy([b]);
+  await verify(bGrant);
+  policy([root, b]);
+  await switchTo(false);
+  await get(roots, { status: 403 });
+  await v1('sources', 404);
+  await switchTo(true);
+  await verify(bGrant);
+  await switchTo(false);
+  policy([root, { ...b, readerIds: [] }]);
+  await get('capabilities');
+  policy([root, b]);
+  await switchTo(true);
+  await get(roots, { status: 403 });
+  await v1('sources', 404);
+});
+
+for (const first of ['both', 'manage']) {
+  test('coverage respects current scopes for checks, revoke and replay starting with ' + first, async t => {
+    const { policy, root, toml, create, get, post, v1 } = await fixture(t);
+    toml(['纸城']);
+    policy([root]);
+    const staticId = (await v1()).sources[0].id;
+    const child = root.path + '/冬/下';
+    const initial = await create(child);
+    const revoke = (token: string) => post(grants + '/' + initial.grantId + '/revoke', {},
+      { token, key: 'withdraw', match: initial.etag });
+    const original = await revoke(first);
+    assert.equal(original.stillCovered, true);
+    const observations = [];
+    for (const token of ['both', 'manage']) {
+      const lookup = await get('operations/withdraw', { token });
+      const retry = await revoke(token);
+      assert.deepEqual(lookup, retry);
+      assert.equal(lookup.stillCovered, true);
+      if (token === first) assert.deepEqual(retry, original);
+      observations.push([token, (await post(check, { path: child }, { token })).coveredBy, lookup.coveredBy]);
+    }
+    assert.deepEqual(observations, [['both', [staticId], [staticId]], ['manage', [], []]]);
+    const parent = await create(root.path + '/冬');
+    const nested = await create(child);
+    const result = await post(grants + '/' + nested.grantId + '/revoke', {},
+      { token: 'manage', key: 'nested', match: nested.etag });
+    assert.deepEqual(result.coveredBy, [parent.sourceId]);
+    assert.deepEqual((await post(check, { path: child }, { token: 'manage' })).coveredBy, [parent.sourceId]);
+    assert.deepEqual((await get('operations/nested')).coveredBy, [staticId, parent.sourceId]);
+  });
+}
