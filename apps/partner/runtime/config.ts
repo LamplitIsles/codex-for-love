@@ -1,5 +1,5 @@
 import { open } from 'node:fs/promises';
-import { closeSync, constants, fstatSync, openSync, readlinkSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readlinkSync, readSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { parse } from 'smol-toml';
@@ -72,12 +72,11 @@ const schema = z.object({
   }
 });
 
-export type Config = z.infer<typeof schema> & { configPath?: string; configTarget?: string };
+export type Config = z.infer<typeof schema> & { configPath?: string; configTarget?: string | null };
 
 // Keep relative settings anchored to the supplied TOML path. On the Linux
 // manuscript host bind protection to the file actually opened through it.
-function configTarget(path: string, fd: number) {
-  if (process.platform !== 'linux') return realpathSync(path);
+function configTarget(fd: number) {
   return new TextDecoder('utf8', { fatal: true }).decode(readlinkSync(`/proc/self/fd/${fd}`, { encoding: 'buffer' }));
 }
 
@@ -86,7 +85,13 @@ async function readConfig(path: string) {
   try {
     if (!(await file.stat()).isFile()) throw new Error('Configuration unavailable');
     const bytes = await file.readFile();
-    return { bytes, target: configTarget(path, file.fd) };
+    // Other config consumers need only the bytes. Keep a missing binding
+    // explicit so manuscript access can reject an unverifiable target.
+    let target: string | null = null;
+    if (process.platform === 'linux') {
+      try { target = configTarget(file.fd); } catch { /* manuscript verification unavailable */ }
+    }
+    return { bytes, target };
   } finally { await file.close(); }
 }
 
@@ -97,7 +102,7 @@ export async function loadConfig(path: string): Promise<Config> {
   return parseConfig(path, snapshot.bytes, snapshot.target);
 }
 
-function parseConfig(path: string, bytes: Buffer, target: string): Config {
+function parseConfig(path: string, bytes: Buffer, target: string | null): Config {
   // TOML diagnostics may include the entire offending line. Never propagate it.
   let raw;
   try { raw = parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
@@ -156,10 +161,13 @@ export function manuscriptAccess(config: Config) {
     const { bytes, target } = await readConfig(configPath);
     const fresh = parseConfig(configPath, bytes, target);
     if (fresh.workspace !== workspace || fresh.state !== config.state) throw new Error('Workspace changed');
+    // Re-reading the current target cannot recover the startup binding.
+    const targetUnavailable = !config.configTarget || !target;
     return {
+      targetUnavailable,
       privatePaths: [...new Set([...privatePaths(config), ...privatePaths(fresh)])],
       paths: fresh.manuscripts?.offline_sources ?? [],
-      current: () => unchanged(configPath, bytes, target),
+      current: () => !targetUnavailable && unchanged(configPath, bytes, target),
     };
   } };
 }
@@ -170,7 +178,7 @@ function unchanged(path: string, bytes: Buffer, target: string) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
-    if (!info.isFile() || info.size !== bytes.length || configTarget(path, fd) !== target) return false;
+    if (!info.isFile() || info.size !== bytes.length || configTarget(fd) !== target) return false;
     const now = Buffer.alloc(bytes.length);
     return readSync(fd, now) === bytes.length && now.equals(bytes);
   } finally { closeSync(fd); }

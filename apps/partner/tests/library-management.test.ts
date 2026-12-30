@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +11,7 @@ import { AuthStore } from '../runtime/auth.ts';
 import { loadConfig, manuscriptAccess } from '../runtime/config.ts';
 import { inspect, manuscriptIdentity } from '../runtime/manuscript-files.ts';
 import type { Partner } from '../runtime/partner.ts';
+import { loadTtsSettings } from '../runtime/tts-settings.ts';
 import { createWebServer } from '../runtime/server.ts';
 
 const origin = 'http://localhost:3082';
@@ -716,3 +718,67 @@ for (const mode of ['restore', 'unreadable', 'replacement', 'first-withdrawal', 
     } finally { db.close(); }
   });
 }
+
+async function withoutFdTargets(action: () => Promise<void>, only?: string) {
+  const original = fs.readlinkSync;
+  try {
+    fs.readlinkSync = new Proxy(original, {
+      apply(target, receiver, args) {
+        if (/^\/proc\/self\/fd\/\d+$/u.test(args[0]) && (!only || original(args[0]) === only)) {
+          throw Object.assign(new Error('Synthetic unavailable descriptor target'), { code: 'ENOENT' });
+        }
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    syncBuiltinESMExports();
+    await action();
+  } finally {
+    fs.readlinkSync = original;
+    syncBuiltinESMExports();
+  }
+}
+
+test('missing fd targets leave ordinary config, TTS settings and disabled v1 available', async t => {
+  const { file, toml, restart, policy, root, v1, get } = await fixture(t);
+  writeFileSync(file, readFileSync(file, 'utf8').split('manuscripts.')[0] +
+    'speech.tts={provider="minimax",voice="local"}\n');
+  await withoutFdTargets(async () => {
+    assert.equal((await loadConfig(file)).name, 'Test');
+    assert.equal((await (await loadTtsSettings(file)).snapshot()).voices.minimax, 'local');
+    await v1('sources', 404);
+    await restart();
+    await v1('sources', 404);
+    policy([root]);
+    await v1('sources', 503);
+    await get(roots, { status: 503 });
+    policy([]);
+    toml();
+    await v1('sources', 503);
+  });
+});
+
+test('missing fd targets at TOML startup cannot be bypassed by later recovery', async t => {
+  const { file, path, mkdir, toml, policy, root, restart, v1, get } = await fixture(t);
+  toml([]);
+  mkdir('最初');
+  const target = path('最初/config.toml');
+  renameSync(file, target);
+  symlinkSync(target, file);
+  // Keep directory identity available so it cannot mask a missing TOML binding.
+  await withoutFdTargets(restart, target);
+  rmSync(file);
+  toml([]);
+  await v1('sources', 404);
+  policy([root]);
+  await get(roots, { status: 503 });
+  await v1('sources', 503);
+  toml();
+  await v1('sources', 503);
+  await restart();
+  assert.equal((await get(roots)).roots[0].rootId, root.rootId);
+  assert.equal((await v1()).sources.length, 1);
+  await withoutFdTargets(async () => {
+    await get(roots, { status: 503 });
+    await v1('sources', 503);
+  }, file);
+});

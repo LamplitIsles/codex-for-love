@@ -4,7 +4,7 @@ import { digest, inspect, ManuscriptError, pin } from './manuscript-files.ts';
 export type ManuscriptAccess = {
   workspace: string;
   state?: string;
-  sources: () => Promise<{ privatePaths?: string[]; paths: readonly string[]; current: () => boolean }>;
+  sources: () => Promise<{ targetUnavailable?: boolean; privatePaths?: string[]; paths: readonly string[]; current: () => boolean }>;
 };
 type Stamps = Map<string, { stamp: string; directory: boolean }>;
 type Source = { id: string; path: string };
@@ -144,7 +144,7 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
 
 export type Snapshot = Awaited<ReturnType<ManuscriptAccess['sources']>>;
 export type SourceView = {
-  disabled: () => boolean;
+  disabled: (snapshot: Snapshot) => boolean;
   resolve: (snapshot: Snapshot, root: ReturnType<typeof pin>, session: string) => { sources: Source[]; policy: string };
 };
 
@@ -165,7 +165,8 @@ export function createManuscripts(access?: ManuscriptAccess, view?: SourceView) 
     try {
       const { workspace } = access;
       const snapshot = await access.sources();
-      if (!snapshot.paths.length && (!view || view.disabled())) fail(404);
+      if (!snapshot.paths.length && (!view || view.disabled(snapshot))) fail(404);
+      if (snapshot.targetUnavailable) fail(503);
       const root = pin(workspace);
       try {
         if (root.key !== workspaceKey) fail(503);

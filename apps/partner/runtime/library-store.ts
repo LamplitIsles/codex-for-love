@@ -249,7 +249,8 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
     }
   }
   const view: SourceView = {
-    disabled: () => !workspaceKey && !readPolicy(join(state, 'library-delegations.json')).length,
+    disabled: snapshot => (!workspaceKey || snapshot.targetUnavailable === true)
+      && !readPolicy(join(state, 'library-delegations.json')).length,
     resolve: (snapshot, root, session) => run(snapshot, root, session, context => {
       if (context.visible.length > 128) fail(413);
       return {

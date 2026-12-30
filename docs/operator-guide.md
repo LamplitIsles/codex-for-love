@@ -196,11 +196,16 @@ changed workspace prevents delivery. Restart Partner to change workspaces.
   additional requests receive 503.
 - Linux x64 needs `openat2`, `/proc/self/fd` and a filesystem that supplies
   generation-aware `name_to_handle_at` handles. Some containers lack these
-  capabilities. Enabled requests then fail closed (503). Within a session
-  and source, renaming or editing in place preserves identity. Update the
-  grant when renaming the source itself. Replacing a file, including an
-  editor's save-by-rename, creates a new identity. Changed bytes produce a
-  new revision. A stale revision on the same document returns 409.
+  capabilities. Ordinary configuration and TTS settings still load when
+  the TOML descriptor target cannot be verified. Disabled manuscript v1
+  routes still return 404. Enabled reads and library management fail closed
+  (503). If the target was unverifiable at startup, restore the capability
+  and restart Partner to establish the startup binding before using sources.
+- Within a session and source, renaming or editing in place preserves
+  identity. Update the grant when renaming the source itself. Replacing a
+  file, including an editor's save-by-rename, creates a new identity.
+  Changed bytes produce a new revision. A stale revision on the same
+  document returns 409.
 
 The signed-in, same-origin GET routes under `/api/manuscripts/` are `sources`
 with `sessionId`, `index` with `sessionId` and `sourceId`, and `read` with both
