@@ -25,6 +25,20 @@ test('library schema retains root identities, actor grants and session receipts 
   assert.equal(db.prepare('SELECT count(*) AS n FROM library_operations').get()!.n, 3);
 });
 
+test('a retired delegation ID cannot bind to a second workspace in the same state', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  initializeLibrarySchema(db);
+  const bind = db.prepare(`INSERT INTO library_roots(workspace_id, root_id, policy_key, directory_key)
+    VALUES (?, ?, 'policy', 'dir') ON CONFLICT DO NOTHING`);
+  assert.equal(bind.run('a', 'original').changes, 1);
+  db.exec('UPDATE library_roots SET retired = 1');
+  initializeLibrarySchema(db);
+  assert.equal(bind.run('b', 'original').changes, 0);
+  assert.equal(bind.run('b', 'fresh').changes, 1);
+  assert.equal(db.prepare("SELECT retired FROM library_roots WHERE workspace_id='a'").get()!.retired, 1);
+});
+
 test('library initialization refuses unrelated and future databases without changing them', t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());

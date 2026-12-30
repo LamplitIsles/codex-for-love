@@ -12,8 +12,8 @@ export function initializeLibrarySchema(db: DatabaseSync): void {
       if (application_id !== 0 || db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()) {
         throw new Error('Unrecognized library database');
       }
-      // Keep the original binding even after withdrawal. An old delegation ID
-      // must never bind to another directory or silently restore access.
+      // Delegation IDs remain unique across workspaces after withdrawal.
+      // The composite key also enforces workspace ownership on grant writes.
       db.exec(`
         CREATE TABLE library_roots (
           workspace_id TEXT NOT NULL,
@@ -21,7 +21,8 @@ export function initializeLibrarySchema(db: DatabaseSync): void {
           policy_key TEXT NOT NULL,
           directory_key TEXT NOT NULL,
           retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
-          PRIMARY KEY (workspace_id, root_id)
+          PRIMARY KEY (workspace_id, root_id),
+          UNIQUE (root_id)
         ) STRICT;
         CREATE TABLE library_grants (
           workspace_id TEXT NOT NULL,
