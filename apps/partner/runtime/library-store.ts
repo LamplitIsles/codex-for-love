@@ -168,11 +168,17 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
     return db;
   }
 
-  // A binding is permanent. Even a rejected request must commit observed withdrawals.
-  function reconcile(db: DatabaseSync, root: Directory, snapshot: Snapshot) {
+  function observe(root: Directory, snapshot: Snapshot) {
     const all = policies(state, workspace, workspaceId, snapshot);
     const configured = all.filter(item => item.workspaceId === workspaceId);
     const observed = configured.map(item => ({ item, key: directoryKey(workspace, root.fd, item.path) }));
+    return { all, configured, observed };
+  }
+
+  // Reconciliation only uses a complete policy and the directory identities
+  // captured with it. Never sample the filesystem during savepoint recovery.
+  function reconcile(db: DatabaseSync, snapshot: Snapshot, observation: ReturnType<typeof observe>) {
+    const { all, configured, observed } = observation;
     for (const { item, key } of observed) {
       db.prepare(`INSERT INTO library_roots(workspace_id,root_id,policy_key,directory_key) VALUES(?,?,?,?)
         ON CONFLICT DO NOTHING`).run(workspaceId, item.rootId, hash(item), key ?? '');
@@ -204,7 +210,8 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('DELETE FROM library_operations WHERE expires_at<=?').run(Date.now());
-      const policy = reconcile(db, root, snapshot);
+      const policy = reconcile(db, snapshot, observe(root, snapshot));
+      let finalObservation: ReturnType<typeof observe> | undefined;
       db.exec('SAVEPOINT request');
       try {
         const read = () => grantsFor(db, workspaceId, owner.actorId, workspace, root.fd, scope, policy.roots, snapshot);
@@ -222,15 +229,17 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
           if (grant.state !== (original?.path === grant.path ? original.state : 'active')) fail(409);
         }
         for (const guard of guards) guard();
-        if (reconcile(db, root, snapshot).policy !== policy.policy || !snapshot.current() ||
+        finalObservation = observe(root, snapshot);
+        if (reconcile(db, snapshot, finalObservation).policy !== policy.policy || !snapshot.current() ||
           inspect(workspace).key !== root.key || databaseKey() !== fileKey) fail(409);
         verify();
         db.exec('COMMIT');
         return result;
       } catch (error) {
         db.exec('ROLLBACK TO request');
-        // Re-observe after rolling back any tentative writes.
-        reconcile(db, root, snapshot);
+        // Keep the initial bindings outside the savepoint. Reapply only a
+        // completed final observation, even if the file has since changed.
+        if (finalObservation) reconcile(db, snapshot, finalObservation);
         db.exec('COMMIT');
         throw error;
       }

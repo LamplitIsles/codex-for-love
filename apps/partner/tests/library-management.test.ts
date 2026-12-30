@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -584,6 +584,11 @@ test('shared state preserves independent workspace bindings and observes foreign
   await switchTo(true);
   await get(roots, { status: 403 });
   await v1('sources', 404);
+  policy([{ ...b, rootId: root.rootId }]);
+  await get(roots, { status: 403 });
+  policy([{ ...b, rootId: 'fresh-b' }]);
+  assert.equal((await get(roots)).roots[0].rootId, 'fresh-b');
+  assert.equal((await create(b.path + '/乙')).state, 'active');
 });
 
 for (const first of ['both', 'manage']) {
@@ -615,5 +620,99 @@ for (const first of ['both', 'manage']) {
     assert.deepEqual(result.coveredBy, [parent.sourceId]);
     assert.deepEqual((await post(check, { path: child }, { token: 'manage' })).coveredBy, [parent.sourceId]);
     assert.deepEqual((await get('operations/nested')).coveredBy, [staticId, parent.sourceId]);
+  });
+}
+
+test('linked TOML protects both startup and current physical parents without changing relative paths', async t => {
+  const { root, policy, file, mkdir, path, restart, get, create } = await fixture(t);
+  const bytes = readFileSync(file);
+  const link = (folder: string) => {
+    mkdir(folder);
+    const target = path(folder + '/private.toml');
+    writeFileSync(target, bytes);
+    rmSync(file);
+    symlinkSync(target, file);
+  };
+  link('启动/内层');
+  await restart();
+  const loaded = await loadConfig(file);
+  assert.equal(loaded.workspace, path(''));
+  assert.equal(loaded.prompts.persona, path('服务/persona'));
+  link('当前/内层');
+  policy([root]);
+  assert.equal((await create(root.path + '/冬')).state, 'active');
+  for (const folder of ['服务', '启动', '启动/内层', '当前', '当前/内层']) {
+    policy([{ ...root, rootId: 'blocked', path: folder }]);
+    await get(roots, { status: 503 });
+  }
+});
+
+test('linked TOML retargeted to identical bytes before v1 delivery invalidates the snapshot', async t => {
+  const { file, mkdir, path, control, root, policy, create, v1 } = await fixture(t);
+  mkdir('另一处');
+  const target = path('另一处/partner.toml');
+  writeFileSync(target, readFileSync(file));
+  renameSync(file, file + '.initial');
+  symlinkSync(file + '.initial', file);
+  policy([root]);
+  const source = await create(root.path + '/冬');
+  const route = 'index&sourceId=' + source.sourceId;
+  control.beforeSend = () => {
+    rmSync(file);
+    symlinkSync(target, file);
+  };
+  await v1(route, 503);
+  assert.equal((await v1(route)).documents.length, 1);
+});
+
+for (const mode of ['restore', 'unreadable', 'replacement', 'first-withdrawal', 'malformed']) {
+  test('observed retirement survives rejected write with ' + mode, async t => {
+    const { root, other, path, policy, policyFile, create, post, get, state } = await fixture(t);
+    const sentinel = { ...other, rootId: 'sentinel', path: '纸城/来稿备份' };
+    const full = [root, other, sentinel];
+    const reduced = [other, sentinel];
+    policy(full);
+    const old = await create(root.path + '/冬');
+    const stable = await create(other.path);
+    if (mode === 'first-withdrawal') policy(reduced);
+    let observations = 0;
+    const generation = manuscriptIdentity.generation;
+    const probe = t.mock.method(manuscriptIdentity, 'generation', (fd: number) => {
+      // Only reconcile opens this unselected directory, after reading the policy.
+      if (readlinkSync('/proc/self/fd/' + fd) === path(sentinel.path)) {
+        observations++;
+        if (mode === 'replacement') {
+          if (observations === 1) {
+            renameSync(path(root.path), path('原根'));
+            mkdirSync(path(root.path));
+          } else if (observations === 2) {
+            rmSync(path(root.path), { recursive: true });
+            renameSync(path('原根'), path(root.path));
+          }
+        } else if (mode === 'first-withdrawal' || mode === 'malformed') writeFileSync(policyFile, '{');
+        else if (observations === 1) policy(reduced);
+        else if (mode === 'restore') policy(full);
+        else chmodSync(policyFile, 0o644);
+      }
+      return generation(fd);
+    });
+    const status = await post(grants + '/' + stable.grantId, { displayName: 'changed' },
+      { method: 'PATCH', key: 'tentative', match: stable.etag, status: 0 });
+    probe.mock.restore();
+    const readFailed = mode === 'first-withdrawal' || mode === 'malformed';
+    assert.equal(status, readFailed ? 503 : 409);
+    assert.equal(observations, readFailed ? 1 : 2);
+    chmodSync(policyFile, 0o600);
+    policy(full);
+    await get('operations/tentative', { status: 404 });
+    const rows = (await get(grants)).grants;
+    assert.equal(rows.find((g: { grantId: string }) => g.grantId === stable.grantId).etag, stable.etag);
+    const retained = mode === 'malformed';
+    assert.equal(rows.some((g: { grantId: string }) => g.grantId === old.grantId), retained);
+    const db = new DatabaseSync(join(state, 'library.db'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT retired FROM library_roots WHERE root_id=?').get(root.rootId)?.retired, retained ? 0 : 1);
+      assert.equal(db.prepare('SELECT count(*) AS n FROM library_grants WHERE grant_id=?').get(old.grantId)?.n, retained ? 1 : 0);
+    } finally { db.close(); }
   });
 }

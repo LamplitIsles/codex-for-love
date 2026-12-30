@@ -252,6 +252,12 @@ filesystem requirements above apply. Local administrators and processes with
 the same host permissions remain trusted. No Agent or client can write this
 policy through the library API. This feature does not grant gift permissions.
 
+Partner accepts a symlink to the TOML file. Relative settings still resolve
+from the supplied path. Keep its parent, the startup target's parent and the
+current target's parent outside delegated trees. The server also blocks their
+subdirectories and any ancestor that would include them recursively. Changing
+the target during verification can interrupt delivery even with identical bytes.
+
 The policy file lists all delegations in this state directory. If several
 workspaces use the same state, retain each workspace's entries when editing.
 Switching workspaces preserves unchanged grants. Requests check directory
@@ -262,13 +268,22 @@ To withdraw, atomically publish the remaining roots. Make a request and confirm
 the change. Once observed, removal, policy changes (including role changes),
 missing roots and directory replacement permanently retire the old binding.
 Use a fresh ID for any change, move, replacement or re-delegation, even if
-the previous configuration is restored. Never recycle IDs between requests.
-Only active dynamic grants persist alongside retirement records and short-lived
-operation receipts. The database contains no document bodies or reading progress.
-Malformed or untrusted policy stops delivery. Repair it before retrying.
-TOML sources retain their own authority and ordering.
-If a TOML edit takes the union above 128, reads return 413. Reduce the
-static list or revoke dynamic grants from the management list. An independent parent
+the previous configuration is restored. Never reuse an ID across workspaces
+sharing state. Confirmed retirements persist even if the concurrent grant
+operation rolls back. Malformed or untrusted policy stops delivery without
+itself withdrawing grants. Repair the policy before retrying.
+
+While a delegation remains valid, each unrevoked dynamic grant persists and
+counts toward the limit of 128 per owner per workspace. This includes
+`unavailable` grants after a directory moves or is replaced. Verify the same
+directory at its new location to relocate it, or revoke the grant to free a
+slot. The database also keeps retirement records and short-lived operation
+receipts. It contains no document bodies or reading progress.
+
+TOML sources retain their own authority and ordering. A separate limit of
+128 applies to the deduplicated union of readable static and dynamic sources.
+If a TOML edit takes the union above 128, reads return 413. Reduce the static
+list or revoke dynamic grants from the management list. An independent parent
 can still cover a revoked child. Stopping a subscription and deleting local
 copies are separate ETOS actions. None of these actions deletes server files.
 
