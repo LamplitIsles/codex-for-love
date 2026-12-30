@@ -178,7 +178,7 @@ visible source exceeds the current S2 record limit; the existing chat history
 remains available while synchronization is paused. No separate service or
 runtime download is required for S2 Lite.
 
-For remote access, set `origin = "https://partner.example.com"` to the exact public HTTPS origin and terminate TLS at a trusted reverse proxy that forwards the original request. The Passkey is tied to this hostname. Browser HTTP, media and WebSocket requests require an owner session. Native clients can use the ETOS OAuth public client with authorization code and S256 PKCE after owner consent; ETOS still needs its own client implementation before it can connect. See the [operator guide](docs/operator-guide.md#browser-authentication) for details.
+For remote access, set `origin = "https://partner.example.com"` to the exact public HTTPS origin and terminate TLS at a trusted reverse proxy that forwards the original request. The Passkey is tied to this hostname. Browser HTTP, media and WebSocket requests require an owner session. Native clients can use the ETOS OAuth public client with authorization code and S256 PKCE after owner consent. Request the additional `source.manage` scope only for delegated source management. See the [operator guide](docs/operator-guide.md#browser-authentication) for details.
 
 Required `[prompts] persona` selects the persona file. Optional `companion` and
 `compaction` paths select UTF-8 prompt files; omitted paths use source defaults.
@@ -431,11 +431,20 @@ offline_sources = ["纸城/夜航", "Archive/Vol 2"]
 
 Every eligible Markdown or text file underneath becomes available automatically.
 Keep drafts outside these trees. Changes apply on the next request without a
-restart. Remove the table or set `offline_sources = []` to disable access.
+restart. Remove the table or set `offline_sources = []` to disable these static grants.
 Removing a nested source leaves any parent grant in effect. Revoking access
 or unbinding a source leaves existing offline copies intact.
 See the [operator guide](docs/operator-guide.md#offline-manuscripts) for
 filesystem requirements, identity rules and limits.
+
+To let a reader manage additional sources, a trusted operator can atomically
+install a private `library-delegations.json` in Partner state. This is off by
+default. The owner needs both a delegated directory and an ETOS OAuth Bearer
+explicitly authorized for `source.manage`. Existing `cfl` logins can read
+the combined sources. ETOS cannot change TOML grants. See
+[delegation setup and API examples](docs/operator-guide.md#delegated-library-sources)
+before enabling any tree. Removing all access requires withdrawing both kinds
+of grant, including any covering parent.
 
 ### Optional local pet
 

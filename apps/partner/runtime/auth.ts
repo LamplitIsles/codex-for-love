@@ -15,7 +15,8 @@ const sessionLifetime = 30 * 24 * 60 * 60;
 export const ownerId = 'owner';
 const clientId = 'etos';
 const redirectUri = 'etosllmstudio://auth/callback';
-const scopes = ['cfl', 'offline_access'];
+const defaults = ['cfl', 'offline_access'];
+const scopes = [...defaults, 'source.manage'];
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const random = () => randomBytes(32).toString('base64url');
 const isFutureTimestamp = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value)) && Date.parse(value) > Date.now();
@@ -66,6 +67,15 @@ export class AuthStore {
       advanced: { defaultCookieAttributes: { sameSite: 'strict', httpOnly: true, secure: origin.startsWith('https:') } },
       session: { expiresIn: sessionLifetime, cookieCache: { enabled: false } },
       hooks: { before: createAuthMiddleware(async ctx => {
+        // The provider otherwise defaults to every registered client scope.
+        if (ctx.path === '/oauth2/authorize') {
+          const params = ctx.method === 'POST' ? ctx.body : ctx.query;
+          if (params && params.scope === undefined) params.scope = defaults.join(' ');
+          if (typeof params?.scope !== 'string' || !params.scope.trim()) throw new APIError('BAD_REQUEST');
+        }
+        if (ctx.body?.oauth_query && !new URLSearchParams(ctx.body.oauth_query).get('scope')) {
+          throw new APIError('BAD_REQUEST');
+        }
         if (ctx.path === '/oauth2/token' && ctx.body?.grant_type === 'refresh_token' && typeof ctx.body.refresh_token === 'string') {
           // The provider validates the grant but does not check its session.
           const token = createHash('sha256').update(ctx.body.refresh_token).digest('base64url');
@@ -131,11 +141,15 @@ export class AuthStore {
     if (!await adapter.findOne({ model: 'user', where: [{ field: 'id', value: ownerId }] })) {
       await adapter.create({ model: 'user', forceAllowId: true, data: { id: ownerId, name: 'Owner', email: 'owner@invalid', emailVerified: false, createdAt: new Date(), updatedAt: new Date() } });
     }
-    if (!await adapter.findOne({ model: 'oauthClient', where: [{ field: 'clientId', value: clientId }] })) {
+    const where = [{ field: 'clientId', value: clientId }];
+    const client = await adapter.findOne<{ scopes?: string[] }>({ model: 'oauthClient', where });
+    if (!client) {
       await adapter.create({ model: 'oauthClient', data: {
         clientId, name: 'ETOS', redirectUris: [redirectUri], tokenEndpointAuthMethod: 'none', applicationType: 'native',
         grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'], requirePKCE: true, scopes,
       } });
+    } else if (!client.scopes?.includes('source.manage')) {
+      await adapter.update({ model: 'oauthClient', where, update: { scopes: [...(client.scopes ?? defaults), 'source.manage'] } });
     }
   }
   async initialize() { await this.ready; }
@@ -168,22 +182,33 @@ export class AuthStore {
     if (!row) throw new AuthFailure('invalid_pairing');
     return `cfl_pairing=${encodeURIComponent(`${row.generation}.${this.sign(row.generation)}`)}; Path=/api/auth; HttpOnly; SameSite=Strict; Max-Age=${pairingLifetime / 1000}${this.origin.startsWith('https:') ? '; Secure' : ''}`;
   }
+  libraryIdentity() {
+    const id = (value: string) => createHmac('sha256', this.secret).update('library\0' + value).digest('base64url');
+    return { issuerId: id('issuer'), actorId: id('actor:' + ownerId) };
+  }
   authorize(request: IncomingMessage): boolean {
+    return this.permissions(request)?.read === true;
+  }
+  permissions(request: IncomingMessage) {
+    if (request.headers.authorization !== undefined && (request.headers.cookie !== undefined
+      || request.headersDistinct?.authorization?.length !== 1)) return;
     const bearer = /^Bearer ([A-Za-z0-9._~-]+)$/u.exec(request.headers.authorization ?? '')?.[1];
     if (bearer) {
       const row = this.db.prepare(`SELECT t."expiresAt",t.revoked,t.scopes,t.resources,t.confirmation,t."userId",t."clientId",t."sessionId",t."refreshId",
-        c."clientId" AS registeredClient,c.disabled AS clientDisabled,s."expiresAt" AS sessionExpiresAt,r.revoked AS refreshRevoked,r."expiresAt" AS refreshExpiresAt
+        c."clientId" AS registeredClient,c.disabled AS clientDisabled,s."userId" AS sessionOwner,s."expiresAt" AS sessionExpiresAt,r.revoked AS refreshRevoked,r."expiresAt" AS refreshExpiresAt
         FROM "oauthAccessToken" t LEFT JOIN "oauthClient" c ON t."clientId"=c."clientId"
         LEFT JOIN "session" s ON t."sessionId"=s.id LEFT JOIN "oauthRefreshToken" r ON t."refreshId"=r.id WHERE t.token=?`).get(createHash('sha256').update(bearer).digest('base64url')) as Record<string, unknown> | undefined;
-      if (!row || row.userId !== ownerId || row.clientId !== clientId || row.registeredClient !== clientId || row.clientDisabled || row.revoked || row.confirmation || !isFutureTimestamp(row.expiresAt)) return false;
-      if (!row.sessionId || !isFutureTimestamp(row.sessionExpiresAt)) return false;
-      if (row.refreshId && (row.refreshRevoked || !isFutureTimestamp(row.refreshExpiresAt))) return false;
+      if (!row || row.userId !== ownerId || row.clientId !== clientId || row.registeredClient !== clientId || row.clientDisabled || row.revoked || row.confirmation || !isFutureTimestamp(row.expiresAt)) return;
+      if (row.sessionOwner !== ownerId || !row.sessionId || !isFutureTimestamp(row.sessionExpiresAt)) return;
+      if (row.refreshId && (row.refreshRevoked || !isFutureTimestamp(row.refreshExpiresAt))) return;
       try {
         const resource = row.resources ? JSON.parse(String(row.resources)) as unknown : [];
-        return Array.isArray(resource) && resource.every(item => item === this.origin) && (JSON.parse(String(row.scopes)) as unknown[]).includes('cfl');
-      } catch { return false; }
+        const granted: unknown = JSON.parse(String(row.scopes));
+        if (!Array.isArray(resource) || !resource.every(item => item === this.origin) || !Array.isArray(granted)) return;
+        return { read: granted.includes('cfl'), manage: resource.includes(this.origin) && granted.includes('source.manage') };
+      } catch { return; }
     }
-    return this.authorizeSession(request);
+    if (request.headers.authorization === undefined && this.authorizeSession(request)) return { read: true, manage: false };
   }
   authorizeSession(request: IncomingMessage): boolean {
     const name = `${this.origin.startsWith('https:') ? '__Secure-' : ''}better-auth.session_token`;
@@ -206,7 +231,7 @@ export class AuthStore {
     const adapter = (await this.auth.$context).adapter;
     const client = await adapter.findOne<{ name: string; clientId: string; disabled?: boolean; redirectUris: string[]; scopes: string[] }>({ model: 'oauthClient', where: [{ field: 'clientId', value: clientId }] });
     if (!client || client.disabled || !client.redirectUris.includes(redirectUri)) throw new Error('Invalid authorization');
-    const requested = params.has('scope') ? params.get('scope')!.split(' ').filter(Boolean) : client.scopes;
+    const requested = params.has('scope') ? params.get('scope')!.split(' ').filter(Boolean) : defaults;
     if (!requested.length || requested.some(scope => !client.scopes.includes(scope))) throw new Error('Invalid authorization');
     return { client: { id: client.clientId, name: client.name }, scopes: requested };
   }

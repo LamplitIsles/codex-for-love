@@ -23,7 +23,7 @@ By default the canonical origin is `http://localhost:<port>`. Open that exact ad
 
 On the CFL host run `codex-for-love pair /path/to/partner.toml` and enter its one-use code on the page within ten minutes. Treat the output as a secret and do not record it in logs, shell history, or URLs. Pairing also provides recovery: creating a code or failing enrollment leaves existing access intact; successful enrollment replaces the old Passkey and revokes older sessions, native grants, and their connections. Signing out also revokes native access and refresh tokens issued from that browser session; other sessions remain active. Sessions expire after 30 days. Cookies are HttpOnly and SameSite=Strict, with Secure on HTTPS. State-changing browser requests and WebSocket upgrades require the configured Origin. Static app assets and authentication endpoints remain available while signed out; data and actions do not.
 
-Post and Keet authenticate their exact webhook POST routes with separate receiver Bearers; neither credential grants browser or human API access. The provider exposes a fixed public `etos` client, with the exact callback `etosllmstudio://auth/callback`, authorization code plus S256 PKCE and owner consent. The client identifier and callback scheme do not prove which app initiated the request. Native clients must check state and issuer, protect their tokens, and implement the OAuth handoff; ETOS does not yet implement it. Native bearer-authenticated POST requests to the human API and WebSocket upgrades must send an `Origin` header equal to the configured canonical origin; missing or foreign origins are rejected. The OAuth issuer is the configured origin plus `/api/auth`, with metadata at `/.well-known/oauth-authorization-server/api/auth`. No unauthenticated local or proxy mode is available.
+Post and Keet authenticate their exact webhook POST routes with separate receiver Bearers; neither credential grants browser or human API access. The provider exposes a fixed public `etos` client, with the exact callback `etosllmstudio://auth/callback`, authorization code plus S256 PKCE and owner consent. The client identifier and callback scheme do not prove which app initiated the request. Native clients must check state and issuer, protect their tokens, and implement the OAuth handoff. Native bearer-authenticated POST requests to the human API and WebSocket upgrades must send an `Origin` header equal to the configured canonical origin; missing or foreign origins are rejected. The OAuth issuer is the configured origin plus `/api/auth`, with metadata at `/.well-known/oauth-authorization-server/api/auth`. No unauthenticated local or proxy mode is available.
 
 <a id="desktop-installation-and-capacitor-mobile-media"></a>
 
@@ -172,7 +172,7 @@ Only grant directories whose contents may be saved offline. Use the optional
 TOML as shown in the [README](../README.md#optional-offline-manuscripts).
 Keep the configuration under administrator control. Edit it atomically.
 The next request picks up additions, renames and removals. A missing table
-or empty array disables access. A missing file, malformed configuration or
+or empty array disables static grants. A missing file, malformed configuration or
 changed workspace prevents delivery. Restart Partner to change workspaces.
 
 - List up to 128 unique directories relative to the workspace. Use literal
@@ -196,17 +196,205 @@ changed workspace prevents delivery. Restart Partner to change workspaces.
   additional requests receive 503.
 - Linux x64 needs `openat2`, `/proc/self/fd` and a filesystem that supplies
   generation-aware `name_to_handle_at` handles. Some containers lack these
-  capabilities. Enabled requests then fail closed (503). Within a session
-  and source, renaming or editing in place preserves identity. Update the
-  grant when renaming the source itself. Replacing a file, including an
-  editor's save-by-rename, creates a new identity. Changed bytes produce a
-  new revision. A stale revision on the same document returns 409.
+  capabilities. Ordinary configuration and TTS settings still load when
+  the TOML descriptor target cannot be verified. Disabled manuscript v1
+  routes still return 404. Enabled reads and library management fail closed
+  (503). If the target was unverifiable at startup, restore the capability
+  and restart Partner to establish the startup binding before using sources.
+- Within a session and source, renaming or editing in place preserves
+  identity. Update the grant when renaming the source itself. Replacing a
+  file, including an editor's save-by-rename, creates a new identity.
+  Changed bytes produce a new revision. A stale revision on the same
+  document returns 409.
 
 The signed-in, same-origin GET routes under `/api/manuscripts/` are `sources`
 with `sessionId`, `index` with `sessionId` and `sourceId`, and `read` with both
 plus `documentId` and `revision`. Use only the returned IDs and revision.
-There is no client grant or write endpoint. Never interpret a failed request
+These three routes are read-only. Never interpret a failed request
 as an empty index or a deletion instruction.
+
+## Delegated library sources
+
+### Operator setup and withdrawal
+
+1. Sign in as the current owner. Call `GET /api/library/v1/capabilities` to
+   obtain this instance's `issuerId`, the owner's `actorId` and the current
+   `workspaceId`. These opaque identifiers survive normal restarts. Preserve
+   Partner state, including the authentication secret and private `library.db`.
+   Re-probe after changing the workspace or instance. Never copy IDs or restore
+   an old grant database as a way to reinstate access.
+2. Only a trusted host operator with delegation authority should prepare the
+   file below. All values are fictional. Substitute the probed workspace and
+   actor IDs and generate a fresh unique `rootId` for each delegation. Use
+   existing dedicated directories. Every directory name below a managed root
+   can be discovered. Every selected subtree includes future eligible documents.
+3. Write a complete UTF-8 file in the same private state directory (0700),
+   owned by the service user, mode 0600. Atomically rename it over
+   `library-delegations.json`. Use a regular single-link file, up to 256 KiB
+   and 128 roots. Missing file or empty roots means no delegation. Changes
+   apply on the next request without restarting. Check the roots list using
+   the management token before adding any sources.
+
+```json
+{
+  "version": 1,
+  "roots": [
+    {"workspaceId":"w1","rootId":"r1","path":"纸城/来稿","managerIds":["p1"],"readerIds":["p1"],"selectRoot":false,"allowOffline":true},
+    {"workspaceId":"w1","rootId":"r2","path":"另一辑","managerIds":["p1"],"readerIds":["p1"],"selectRoot":true,"allowOffline":true}
+  ]
+}
+```
+
+`managerIds` permits directory discovery with the management scope. To grant
+a source to oneself the owner must also be in `readerIds` and `allowOffline`
+must be true. With `selectRoot:false` only descendants can be selected under
+that delegation. Do not nest private or more restricted content under any
+broader grant. There are no subtree exclusions. The server rejects the workspace
+root, unsafe paths and overlap with known private locations inside the workspace
+such as Partner state, the TOML directory and configured Codex home. Operators
+must exclude other private data, installation trees and aliases. The Linux
+filesystem requirements above apply. Local administrators and processes with
+the same host permissions remain trusted. No Agent or client can write this
+policy through the library API. This feature does not grant gift permissions.
+
+Partner accepts a symlink to the TOML file. Relative settings still resolve
+from the supplied path. For each parent directory of the supplied path,
+startup target and current target, Partner rejects overlapping delegations
+only if that parent is strictly inside the workspace. This includes the
+directory itself, its descendants and any ancestor that covers it. A parent
+at or above the workspace does not automatically protect the workspace's
+subtrees. Keep private material outside all delegated trees. Changing the
+target during verification can interrupt delivery even with identical bytes.
+
+The policy file lists all delegations in this state directory. If several
+workspaces use the same state, retain each workspace's entries when editing.
+Switching workspaces preserves unchanged grants. Requests check directory
+identity only in the current workspace. Removing or changing another workspace's
+entry in the shared policy retires that binding even before switching back.
+
+To withdraw, atomically publish the remaining roots. Make a request and confirm
+the change. Once observed, removal, policy changes (including role changes),
+missing roots and directory replacement permanently retire the old binding.
+Use a fresh ID for any change, move, replacement or re-delegation, even if
+the previous configuration is restored. Never reuse an ID across workspaces
+sharing state. Confirmed retirements persist even if the concurrent grant
+operation rolls back. Malformed or untrusted policy stops delivery without
+itself withdrawing grants. Repair the policy before retrying.
+
+While a delegation remains valid, each unrevoked dynamic grant persists and
+counts toward the limit of 128 per owner per workspace. This includes
+`unavailable` grants after a directory moves or is replaced. Verify the same
+directory at its new location to relocate it, or revoke the grant to free a
+slot. The database also keeps retirement records and short-lived operation
+receipts. It contains no document bodies or reading progress.
+
+TOML sources retain their own authority and ordering. A separate limit of
+128 applies to the deduplicated union of readable static and dynamic sources.
+If a TOML edit takes the union above 128, reads return 413. Reduce the static
+list or revoke dynamic grants from the management list. An independent parent
+can still cover a revoked child. Stopping a subscription and deleting local
+copies are separate ETOS actions. None of these actions deletes server files.
+
+### ETOS authorization and requests
+
+Keep the existing `etos` authorization-code flow with S256 PKCE, state,
+issuer checks, exact redirect `etosllmstudio://auth/callback` and owner
+consent. For management start a fresh authorization with
+`scope=cfl%20offline_access%20source.manage` and the canonical Partner origin
+as `resource` on authorization and token requests. The registered client gains
+the option on startup. Existing consent and refresh tokens cannot add it.
+Omitting scope retains `cfl offline_access`. The `cfl` scope or an authenticated
+browser session supplies `library.read`. Management alone gives no chat or
+manuscript read access. Use only `Authorization: Bearer <access-token>` for
+management, without cookies. Send the exact configured `Origin` on every
+POST and PATCH. Foreign origins and cross-site requests are rejected.
+
+The following routes use `/api/library/v1`, UTF-8 JSON and
+`Cache-Control: no-store`. Send `Content-Type: application/json` and at most 16 KiB for writes
+and checks. Include the active chat `sessionId` on every request except the
+capability probe, in the query for GET and the JSON body otherwise. No extra
+or duplicate fields. Only the check body accepts an input path. IDs and
+operation keys are 1–128 ASCII letters, digits, underscores or hyphens.
+Display names are trimmed, 1–128 Unicode characters without control, format,
+line separator or slash characters. Lists accept `limit` (default 30, maximum
+100) and `cursor`. Reuse the returned `nextCursor` with identical parameters
+until null. Restart pagination after a conflict, policy change or server restart.
+
+```http
+GET /api/library/v1/capabilities
+```
+
+```json
+{"version":1,"issuerId":"i1","actorId":"p1","workspaceId":"w1","enabled":["sources"],"allowed":["library.read"],"requestable":["source.manage"]}
+```
+
+`requestable` advertises an additional scope for a delegated manager.
+`allowed` lists capabilities of this login. Recheck permission per resource.
+All successful bodies below include `version:1`. Lists include `nextCursor`.
+
+| Route | Input and result |
+| --- | --- |
+| GET /sources | `sources[]` contains sourceId, path, displayName, offlineAllowed. The same active union feeds v1, deduplicated by directory identity, with up to 128 sources. |
+| GET /management/roots | `roots[]` contains rootId, path, offlineAllowed, folderId, name, selectable, hasVisibleChildren. |
+| GET /management/directories | Supply rootId and optionally folderId. `directories[]` contains folderId, name, selectable, hasVisibleChildren for one level. Browsing checks at most 8,192 entries per request including child probes. |
+| POST /management/check | Send path or both rootId and folderId. Returns a short selection and covering source IDs. No grant is created. |
+| GET /management/grants | `grants[]` contains grantId, sourceId, path, displayName, originKind (static or dynamic), state (active or unavailable), editable, actions and etag. TOML metadata requires read scope. Static items have no actions. |
+| POST /management/grants | Send selectionId, displayName and confirmOffline=true. Returns 201. |
+| PATCH /management/grants/{grantId} | Send either displayName or a fresh selectionId for the same directory. A verified relocation retains sourceId. A moved or substituted directory is unavailable until verified. |
+| POST /management/grants/{grantId}/replace | Send selectionId for a different directory, confirmOffline=true and optional displayName. Returns oldGrantId and oldSourceId alongside the new grant. |
+| POST /management/grants/{grantId}/revoke | Send only sessionId. Returns operationId, grantId, sourceId, state=revoked, stillCovered and coveredBy (remaining source IDs for that path). Refresh the grant and its etag if the directory moved. |
+| GET /operations/{operationId} | Query the original owner, workspace and active session's retained result. Returns 200 if still available and authorized. |
+
+```http
+POST /api/library/v1/management/check
+Origin: https://partner.example
+Authorization: Bearer <access-token>
+Content-Type: application/json
+
+{"sessionId":"c1","path":"纸城/来稿/第一辑"}
+```
+
+```json
+{"version":1,"canonicalPath":"纸城/来稿/第一辑","selectionId":"sel1","expiresAt":"2027-01-01T10:05:00Z","recursive":true,"offlineAllowed":true,"coveredBy":[]}
+```
+
+```http
+POST /api/library/v1/management/grants
+Origin: https://partner.example
+Authorization: Bearer <access-token>
+Content-Type: application/json
+Idempotency-Key: op1
+
+{"sessionId":"c1","selectionId":"sel1","displayName":"窗边来稿","confirmOffline":true}
+```
+
+```json
+{"version":1,"operationId":"op1","grantId":"g1","sourceId":"s1","path":"纸城/来稿/第一辑","displayName":"窗边来稿","state":"active","etag":"\"v1\""}
+```
+
+On check, revoke, operation lookup and same-key retries, `coveredBy` includes
+only source IDs visible to the current token. A management-only token can see
+dynamic grants. Add `cfl` to see TOML grants as well. Revocation records actual
+coverage at commit, so `stillCovered` can be true with an empty `coveredBy`
+array. Changing scopes can change which IDs appear in the same saved receipt.
+
+Folder and selection IDs expire after five minutes or earlier on eviction,
+restart or policy change. Recheck before submitting. Generate a unique
+`Idempotency-Key` per persistent write. For edits, replacement and revocation
+also send the exact quoted strong version, e.g. `If-Match: "v1"`. Create,
+rename, relocation and replacement return the grant fields above and an
+ETag header. Updates return 200. A repeated identical, still valid operation
+returns the saved result. Receipts expire after 24 hours and are pruned on
+access. After timeout query `GET /api/library/v1/operations/op1?sessionId=c1`.
+A missing or expired receipt cannot prove failure. Refresh grants and
+reconcile before acting. Never blindly resend with a fresh key.
+
+Errors use `{"version":1,"error":{"code":"conflict","retryable":false}}`.
+400 invalid_request, 401 unauthorized, 403 forbidden, 404 not_found (including
+invisible paths), 409 conflict (including stale selection, changed result,
+duplicate source or key reuse), 412 precondition_failed, 413 limit_exceeded,
+428 precondition_required, 503 unavailable. Only 503 sets retryable. Reconcile
+unknown writes even on 503. Keep offline copies on any failure.
 
 ## Optional Keet ingress
 

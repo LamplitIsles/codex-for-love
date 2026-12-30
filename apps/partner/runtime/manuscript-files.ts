@@ -77,3 +77,32 @@ export function inspect(...args: Parameters<typeof pin>) {
   try { return { key: file.key, stamp: file.stamp }; }
   finally { file.close(); }
 }
+
+// Observe a directory while its descriptor is still pinned. Missing paths,
+// links and wrong types are definitive. I/O or handle failures are not.
+export function directoryAccess(workspace: string, fd: number, observe?: (path: string, key?: string) => void) {
+  const absent = (error: unknown) => error instanceof ManuscriptError && (error.staleLocation || error.status === 403);
+  function open(path: string) {
+    let directory;
+    try { directory = pin(workspace, fd, path); }
+    catch (error) {
+      if (absent(error)) observe?.(path);
+      throw error;
+    }
+    try {
+      observe?.(path, directory.key);
+      return directory;
+    } catch (error) { directory.close(); throw error; }
+  }
+  function stat(path: string) {
+    const directory = open(path);
+    try { return { key: directory.key, stamp: directory.stamp }; }
+    finally { directory.close(); }
+  }
+  function key(path: string) {
+    try { return stat(path).key; }
+    catch (error) { if (!absent(error)) throw error; }
+  }
+  return { open, stat, key };
+}
+export type DirectoryAccess = ReturnType<typeof directoryAccess>;

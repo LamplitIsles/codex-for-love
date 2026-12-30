@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { fstatSync } from 'node:fs';
+import { loadConfig, manuscriptAccess } from '../runtime/config.ts';
+import { inspect, manuscriptIdentity } from '../runtime/manuscript-files.ts';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -316,14 +319,24 @@ test('sign-out revokes native grants issued to the browser session', async () =>
   } finally { activeSocket?.terminate(); await app.close(); await f.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('native grants require their authorizing session to remain live', async () => {
+test('native grants require their authorizing session to remain live', async t => {
   const { createHash, randomBytes } = await import('node:crypto');
   const { DatabaseSync } = await import('node:sqlite');
   const root = await mkdtemp(join(tmpdir(), 'cfl-ba-session-grants-'));
   const assets = join(root, 'assets'); await mkdir(assets); await writeFile(join(assets, 'index.html'), 'test app');
   const auth = new AuthStore(root, origin);
-  const partner = { close: async () => {} } as unknown as Partner;
-  const app = createWebServer(partner, assets, { auth });
+  const partner = {
+    historySession: () => 'chat', historySignal: () => new AbortController().signal, close: async () => {},
+  } as unknown as Partner;
+  try { inspect(assets); }
+  catch {
+    t.diagnostic('Synthetic generation handles on this test mount');
+    t.mock.method(manuscriptIdentity, 'generation', (fd: number) => Buffer.from(String(fstatSync(fd).ino)));
+  }
+  const config = join(root, 'partner.toml');
+  await writeFile(config, 'name="Test"\nworkspace="assets"\nstate="."\nprompts.persona="persona"\n');
+  await mkdir(join(assets, 'public'));
+  const app = createWebServer(partner, assets, { auth, manuscripts: manuscriptAccess(await loadConfig(config)) });
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
   const request = (path: string, options: { method?: string; data?: unknown; form?: URLSearchParams; cookies?: string[]; token?: string } = {}) => fetch(base + path, {
@@ -353,13 +366,20 @@ test('native grants require their authorizing session to remain live', async () 
       assert.equal(response.status, 200, await response.clone().text());
       return cookie(response, 'better-auth.session_token');
     };
-    const grant = async (session: string): Promise<Tokens> => {
+    const grant = async (session: string, scope = 'cfl offline_access', post = false, consentRequired = false): Promise<Tokens> => {
       const verifier = randomBytes(32).toString('base64url');
       const query = new URLSearchParams({ client_id: 'etos', redirect_uri: 'etosllmstudio://auth/callback', response_type: 'code', scope: 'cfl offline_access', resource: origin, state: 'session-test', code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') });
-      const response = await request(`/api/auth/oauth2/authorize?${query}`, { cookies: [session] });
+      if (scope) query.set('scope', scope);
+      else query.delete('scope');
+      const response = post
+        ? await request('/api/auth/oauth2/authorize', { method: 'POST', form: query, cookies: [session] })
+        : await request(`/api/auth/oauth2/authorize?${query}`, { cookies: [session] });
       assert.equal(response.status, 200, await response.clone().text());
       let location = new URL((await response.json() as { url: string }).url, origin);
+      if (consentRequired) assert.equal(location.pathname, '/consent');
       if (location.pathname === '/consent') {
+        const details = await auth.consentDetails(location.search.slice(1));
+        assert.deepEqual(details.scopes, (scope || 'cfl offline_access').split(' '));
         const consent = await request('/api/auth/oauth2/consent', { method: 'POST', cookies: [session], data: { accept: true, oauth_query: location.search.slice(1) } });
         assert.equal(consent.status, 200, await consent.clone().text());
         location = new URL((await consent.json() as { url: string }).url);
@@ -371,11 +391,40 @@ test('native grants require their authorizing session to remain live', async () 
     };
     const db = new DatabaseSync(join(root, 'auth.db'));
     try {
-      let tokens = await grant(initialSession);
+      const capabilities = '/api/library/v1/capabilities';
+      const roots = '/api/library/v1/management/roots?sessionId=chat';
+      const cookieLogin = { cookies: [initialSession] };
+      const { workspaceId, actorId } = await request(capabilities, cookieLogin).then(r => r.json());
+      await writeFile(join(root, 'library-delegations.json'), JSON.stringify({ version: 1, roots: [{
+        rootId: 'test', workspaceId, managerIds: [actorId], readerIds: [actorId], path: 'public',
+        selectRoot: true, allowOffline: true,
+      }] }), { mode: 0o600 });
+      assert.equal((await request(roots, cookieLogin)).status, 403);
+      assert.equal((await request(roots, { ...cookieLogin, token: 'invalid' })).status, 401);
+      const permissions = async (token: string) => (await request(capabilities, { token }).then(r => r.json())).allowed;
+      const reader = ['library.read'];
+      let tokens = await grant(initialSession, '', false, true);
+      assert.deepEqual(await permissions(tokens.access_token), reader);
+      const management = await grant(initialSession, 'source.manage offline_access', false, true);
+      assert.deepEqual(await permissions(management.access_token), ['source.manage']);
+      assert.equal((await request(roots, { token: management.access_token })).status, 200);
+      assert.equal((await request(roots, { ...cookieLogin, token: management.access_token })).status, 401);
+      assert.equal(await state(management.access_token), 'signed_out');
+      assert.equal((await request('/api/cancel', { method: 'POST', data: {}, token: management.access_token })).status, 401);
+      const combined = await grant(initialSession, 'cfl offline_access source.manage', false, true);
+      assert.deepEqual(await permissions(combined.access_token), ['library.read', 'source.manage']);
+      for (const post of [false, true]) assert.deepEqual(await permissions((await grant(initialSession, '', post)).access_token), reader);
+      assert.deepEqual(await permissions(tokens.access_token), reader);
+      const upgrade = await request('/api/auth/oauth2/token', { method: 'POST', form: new URLSearchParams({
+        grant_type: 'refresh_token', client_id: 'etos', refresh_token: tokens.refresh_token, resource: origin, scope: 'source.manage',
+      }) });
+      assert.equal(upgrade.status, 400);
+      assert.equal((await upgrade.json()).error, 'invalid_scope');
       assert.equal(await state(tokens.access_token), 'signed_in');
       const validRefresh = await refresh(tokens.refresh_token);
       assert.equal(validRefresh.status, 200, await validRefresh.clone().text());
       tokens = await validRefresh.json() as Tokens;
+      assert.deepEqual(await permissions(tokens.access_token), reader);
       assert.equal(await state(tokens.access_token), 'signed_in');
       const sessionId = (db.prepare('SELECT "sessionId" FROM "oauthRefreshToken" WHERE token=?').get(stored(tokens.refresh_token)) as { sessionId: string }).sessionId;
       db.prepare('UPDATE "session" SET "expiresAt"=? WHERE id=?').run(new Date(0).toISOString(), sessionId);
@@ -412,4 +461,28 @@ test('native grants require their authorizing session to remain live', async () 
       assert.notEqual((await refresh(tokens.refresh_token)).status, 200, 'deleted session must not refresh');
     } finally { db.close(); }
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('existing ETOS client gains only the requestable scope and stays disabled across restarts', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = await mkdtemp(join(tmpdir(), 'cfl-ba-existing-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const restart = async () => {
+    const store = new AuthStore(root, origin);
+    try {
+      await store.initialize();
+      // Let Better Auth's asynchronous schema probe finish before closing SQLite.
+      await new Promise<void>(resolve => setImmediate(resolve));
+    } finally { store.close(); }
+  };
+  await restart();
+  const db = new DatabaseSync(join(root, 'auth.db'));
+  t.after(() => db.close());
+  db.prepare('UPDATE oauthClient SET disabled=1,name=?,scopes=?').run('Existing', JSON.stringify(['cfl', 'offline_access']));
+  await restart();
+  await restart();
+  const row = db.prepare('SELECT name,disabled,scopes FROM oauthClient').get()!;
+  assert.equal(row.disabled, 1);
+  assert.equal(row.name, 'Existing');
+  assert.deepEqual(JSON.parse(String(row.scopes)), ['cfl', 'offline_access', 'source.manage']);
 });

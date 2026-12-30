@@ -5,6 +5,7 @@ import { BarkSettingsError } from './bark.ts';
 import { ModelPreferenceError } from './model-preference.ts';
 import { APPEARANCE_PATH, WORKSPACE_IMAGE_PATH } from '@lamplit/contracts';
 import { imageHttp, stickerHttp } from '@lamplit/contracts/server';
+import { createLibrary } from './library-http.ts';
 import { createManuscripts, type ManuscriptAccess } from './manuscripts.ts';
 import { ManuscriptError } from './manuscript-files.ts';
 import { createChatSocket } from './chat.ts';
@@ -54,7 +55,8 @@ function json(response: ServerResponse, value: unknown, status = 200, cacheContr
   response.end(JSON.stringify(value));
 }
 export function createWebServer(partner: Partner, assets: string, options: { auth: AuthStore; manuscripts?: ManuscriptAccess; keetReceiver?: string; conversationSearch?: ConversationSearch; chatSync?: ChatSyncProxy }) {
-  const manuscripts = createManuscripts(options.manuscripts);
+  const library = createLibrary(options.auth, options.manuscripts);
+  const manuscripts = createManuscripts(options.manuscripts, library.view);
   const serve = sirv(assets, {
     single: false,
     setHeaders(response, pathname) {
@@ -157,6 +159,12 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         if (!authorizationNavigation && request.headers.origin && !options.auth.sameOrigin(request)) return fail('forbidden_origin', 'Open the configured site origin and try again.', 403);
         response.setHeader('cache-control', 'no-store');
         await options.auth.handle(request, response, revokeConnections);
+        return;
+      }
+      if (path.startsWith('/api/library/v1/')) {
+        const signal = partner.historySignal();
+        await library.handle(request, response, path.slice('/api/library/v1/'.length),
+          () => signal.aborted ? undefined : partner.historySession());
         return;
       }
       if (!serviceRoute) {
@@ -668,7 +676,7 @@ export function createWebServer(partner: Partner, assets: string, options: { aut
         if (server.listening) await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
         try { await options.chatSync?.close?.(); }
         finally { await partner.close(); }
-      } finally { options.auth.close(); }
+      } finally { library.close(); options.auth.close(); }
     })();
   } };
 }
