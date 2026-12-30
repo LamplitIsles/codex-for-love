@@ -130,15 +130,20 @@ function parseConfig(path: string, bytes: Buffer): Config {
 export function manuscriptAccess(config: Config) {
   const { configPath, workspace } = config;
   if (!configPath || !workspace) return undefined;
-  return { workspace, async sources() {
+  const privatePaths = (value: Config) => [
+    value.state, dirname(configPath), value.codex.home, value.prompts.persona, value.prompts.companion,
+    value.prompts.compaction, value.codex.socket_path,
+  ].filter((path): path is string => !!path);
+  return { workspace, state: config.state, async sources() {
     const file = await open(configPath, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
       if (!info.isFile()) throw new Error('Configuration unavailable');
       const bytes = await file.readFile();
       const fresh = parseConfig(configPath, bytes);
-      if (fresh.workspace !== workspace) throw new Error('Workspace changed');
+      if (fresh.workspace !== workspace || fresh.state !== config.state) throw new Error('Workspace changed');
       return {
+        privatePaths: [...new Set([...privatePaths(config), ...privatePaths(fresh)])],
         paths: fresh.manuscripts?.offline_sources ?? [],
         current: () => unchanged(configPath, bytes),
       };

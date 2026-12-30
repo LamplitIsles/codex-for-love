@@ -142,14 +142,14 @@ export class AuthStore {
       await adapter.create({ model: 'user', forceAllowId: true, data: { id: ownerId, name: 'Owner', email: 'owner@invalid', emailVerified: false, createdAt: new Date(), updatedAt: new Date() } });
     }
     const where = [{ field: 'clientId', value: clientId }];
-    const client = await adapter.findOne<{ scopes: string[] }>({ model: 'oauthClient', where });
+    const client = await adapter.findOne<{ scopes?: string[] }>({ model: 'oauthClient', where });
     if (!client) {
       await adapter.create({ model: 'oauthClient', data: {
         clientId, name: 'ETOS', redirectUris: [redirectUri], tokenEndpointAuthMethod: 'none', applicationType: 'native',
         grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'], requirePKCE: true, scopes,
       } });
-    } else if (!client.scopes.includes('source.manage')) {
-      await adapter.update({ model: 'oauthClient', where, update: { scopes: [...client.scopes, 'source.manage'] } });
+    } else if (!client.scopes?.includes('source.manage')) {
+      await adapter.update({ model: 'oauthClient', where, update: { scopes: [...(client.scopes ?? defaults), 'source.manage'] } });
     }
   }
   async initialize() { await this.ready; }

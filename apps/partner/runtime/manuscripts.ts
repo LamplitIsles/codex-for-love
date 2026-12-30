@@ -3,7 +3,8 @@ import { digest, inspect, ManuscriptError, pin } from './manuscript-files.ts';
 
 export type ManuscriptAccess = {
   workspace: string;
-  sources: () => Promise<{ paths: readonly string[]; current: () => boolean }>;
+  state?: string;
+  sources: () => Promise<{ privatePaths?: string[]; paths: readonly string[]; current: () => boolean }>;
 };
 type Stamps = Map<string, { stamp: string; directory: boolean }>;
 type Source = { id: string; path: string };
@@ -11,9 +12,9 @@ type Document = Source & { revision: string };
 const fail = (status: number): never => { throw new ManuscriptError(status); };
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const order = new Intl.Collator('en', { numeric: true });
-const identity = (scope: string, key: string) => digest(scope, Buffer.from(key));
+export const identity = (scope: string, key: string) => digest(scope, Buffer.from(key));
 
-function validate(path: string) {
+export function validate(path: string) {
   if (Array.from(path).length > 512) fail(413);
   if (!path.isWellFormed() || /[\p{Cc}\\:]/u.test(path) || path.split('/').some(p => !p || p.startsWith('.'))) fail(403);
 }
@@ -25,8 +26,7 @@ function parseQuery(route: string, query: URLSearchParams) {
   return Object.fromEntries(query);
 }
 
-function list(workspace: string, root: number, scope: string, paths: readonly string[]) {
-  if (!paths.length) fail(404);
+export function staticSources(workspace: string, root: number, scope: string, paths: readonly string[]) {
   if (paths.length > 128) fail(413);
   const ids = new Set<string>();
   return paths.map(path => {
@@ -142,7 +142,13 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
   return { version: 1, sourceId, documents };
 }
 
-export function createManuscripts(access?: ManuscriptAccess) {
+export type Snapshot = Awaited<ReturnType<ManuscriptAccess['sources']>>;
+export type SourceView = {
+  disabled: () => boolean;
+  resolve: (snapshot: Snapshot, root: ReturnType<typeof pin>, session: string) => { sources: Source[]; policy: string };
+};
+
+export function createManuscripts(access?: ManuscriptAccess, view?: SourceView) {
   let active = 0;
   const hints = new Map<string, string>();
   let workspaceKey: string | undefined;
@@ -158,13 +164,19 @@ export function createManuscripts(access?: ManuscriptAccess) {
     active++;
     try {
       const { workspace } = access;
-      const { paths } = await access.sources();
-      if (!paths.length) fail(404);
+      const snapshot = await access.sources();
+      if (!snapshot.paths.length && (!view || view.disabled())) fail(404);
       const root = pin(workspace);
       try {
         if (root.key !== workspaceKey) fail(503);
         const scope = identity(input.sessionId, root.key);
-        const sources = list(workspace, root.fd, scope, paths);
+        const resolve = (config: Snapshot) => {
+          const result = view?.resolve(config, root, input.sessionId) ?? { sources: staticSources(workspace, root.fd, scope, config.paths) };
+          if (!result.sources.length) fail(404);
+          return result;
+        };
+        const initial = resolve(snapshot);
+        const { sources } = initial;
         check();
         const stamps: Stamps = new Map();
         const source = sources.find(item => item.id === input.sourceId);
@@ -177,12 +189,15 @@ export function createManuscripts(access?: ManuscriptAccess) {
         // guard. No asynchronous work may separate it from response.end().
         send(json, () => {
           check();
-          if (inspect(workspace).key !== root.key
-            || JSON.stringify(list(workspace, root.fd, scope, fresh.paths)) !== JSON.stringify(sources)) fail(403);
+          const checkAccess = () => {
+            if (inspect(workspace).key !== root.key || JSON.stringify(resolve(fresh)) !== JSON.stringify(initial)) fail(403);
+          };
+          checkAccess();
           for (const [path, { stamp, directory }] of stamps) {
             if (inspect(workspace, root.fd, path, directory).stamp !== stamp) fail(503);
           }
           if (source && inspect(workspace, root.fd, source.path).stamp !== stamps.get(source.path)?.stamp) fail(503);
+          if (view && stamps.size) checkAccess();
           if (!fresh.current()) fail(403);
           check();
         });
