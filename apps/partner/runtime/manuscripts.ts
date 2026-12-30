@@ -1,5 +1,5 @@
 import { open, opendir } from 'node:fs/promises';
-import { digest, inspect, ManuscriptError, pin } from './manuscript-files.ts';
+import { digest, directoryAccess, inspect, ManuscriptError, pin, type DirectoryAccess } from './manuscript-files.ts';
 
 export type ManuscriptAccess = {
   workspace: string;
@@ -26,12 +26,12 @@ function parseQuery(route: string, query: URLSearchParams) {
   return Object.fromEntries(query);
 }
 
-export function staticSources(workspace: string, root: number, scope: string, paths: readonly string[]) {
+export function staticSources(directories: DirectoryAccess, scope: string, paths: readonly string[]) {
   if (paths.length > 128) fail(413);
   const ids = new Set<string>();
   return paths.map(path => {
     validate(path);
-    const id = identity(scope, inspect(workspace, root, path).key);
+    const id = identity(scope, directories.stat(path).key);
     if (ids.has(id)) fail(503);
     ids.add(id);
     return { id, path };
@@ -55,18 +55,18 @@ async function content(file: ReturnType<typeof pin>, id: string) {
   } finally { await reader.close(); }
 }
 
-async function scan(workspace: string, root: number, scope: string, source: Source, query: Record<string, string>,
+async function scan(workspace: string, root: number, directories: DirectoryAccess, scope: string, source: Source, query: Record<string, string>,
   check: () => void, stamps: Stamps, hints: Map<string, string>) {
   const { sourceId, documentId, revision } = query;
   const documents: Document[] = [];
   const ids = new Set<string>();
   let count = 0;
-  const sourceStamp = inspect(workspace, root, source.path);
+  const sourceStamp = directories.stat(source.path);
   if (identity(scope, sourceStamp.key) !== sourceId) fail(403);
   stamps.set(source.path, { stamp: sourceStamp.stamp, directory: true });
   const checkSource = () => {
     check();
-    if (inspect(workspace, root, source.path).stamp !== sourceStamp.stamp) fail(503);
+    if (directories.stat(source.path).stamp !== sourceStamp.stamp) fail(503);
   };
   async function document(path: string, hinted = false) {
     checkSource();
@@ -110,7 +110,7 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
     checkSource();
     const prefix = pending.pop()!;
     const relative = prefix ? source.path + '/' + prefix : source.path;
-    const dir = pin(workspace, root, relative);
+    const dir = directories.open(relative);
     try {
       stamps.set(relative, { stamp: dir.stamp, directory: true });
       // Node 24 supports raw names here, but @types/node omits this overload.
@@ -132,7 +132,7 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
           if (found) return found;
         }
       }
-      if (inspect(workspace, root, relative).stamp !== dir.stamp) fail(503);
+      if (directories.stat(relative).stamp !== dir.stamp) fail(503);
     } finally { dir.close(); }
   }
   if (documentId) fail(404);
@@ -145,7 +145,9 @@ async function scan(workspace: string, root: number, scope: string, source: Sour
 export type Snapshot = Awaited<ReturnType<ManuscriptAccess['sources']>>;
 export type SourceView = {
   disabled: (snapshot: Snapshot) => boolean;
-  resolve: (snapshot: Snapshot, root: ReturnType<typeof pin>, session: string) => { sources: Source[]; policy: string };
+  resolve: (snapshot: Snapshot, root: ReturnType<typeof pin>, session: string) => {
+    sources: Source[]; policy: string; directories: DirectoryAccess;
+  };
 };
 
 export function createManuscripts(access?: ManuscriptAccess, view?: SourceView) {
@@ -171,18 +173,21 @@ export function createManuscripts(access?: ManuscriptAccess, view?: SourceView) 
       try {
         if (root.key !== workspaceKey) fail(503);
         const scope = identity(input.sessionId, root.key);
+        const local = directoryAccess(workspace, root.fd);
         const resolve = (config: Snapshot) => {
-          const result = view?.resolve(config, root, input.sessionId) ?? { sources: staticSources(workspace, root.fd, scope, config.paths) };
+          const result = view?.resolve(config, root, input.sessionId) ?? {
+            directories: local, sources: staticSources(local, scope, config.paths), policy: undefined,
+          };
           if (!result.sources.length) fail(404);
           return result;
         };
         const initial = resolve(snapshot);
-        const { sources } = initial;
+        const { sources, directories } = initial;
         check();
         const stamps: Stamps = new Map();
         const source = sources.find(item => item.id === input.sourceId);
         const result = route === 'sources' ? { version: 1, sources }
-          : await scan(workspace, root.fd, scope, source ?? fail(404), input, check, stamps, hints);
+          : await scan(workspace, root.fd, directories, scope, source ?? fail(404), input, check, stamps, hints);
         const json = JSON.stringify(result);
         if (Buffer.byteLength(json) > 4 * 1024 * 1024) fail(413);
         const fresh = await access.sources();
@@ -191,13 +196,16 @@ export function createManuscripts(access?: ManuscriptAccess, view?: SourceView) 
         send(json, () => {
           check();
           const checkAccess = () => {
-            if (inspect(workspace).key !== root.key || JSON.stringify(resolve(fresh)) !== JSON.stringify(initial)) fail(403);
+            if (inspect(workspace).key !== root.key) fail(403);
+            const current = resolve(fresh);
+            if (current.policy !== initial.policy || JSON.stringify(current.sources) !== JSON.stringify(sources)) fail(403);
           };
           checkAccess();
           for (const [path, { stamp, directory }] of stamps) {
-            if (inspect(workspace, root.fd, path, directory).stamp !== stamp) fail(503);
+            const now = directory ? directories.stat(path) : inspect(workspace, root.fd, path, false);
+            if (now.stamp !== stamp) fail(503);
           }
-          if (source && inspect(workspace, root.fd, source.path).stamp !== stamps.get(source.path)?.stamp) fail(503);
+          if (source && directories.stat(source.path).stamp !== stamps.get(source.path)?.stamp) fail(503);
           if (view && stamps.size) checkAccess();
           if (!fresh.current()) fail(403);
           check();

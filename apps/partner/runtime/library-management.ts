@@ -1,9 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { opendirSync } from 'node:fs';
 import { basename } from 'node:path';
-import { inspect, ManuscriptError, pin } from './manuscript-files.ts';
+import { ManuscriptError } from './manuscript-files.ts';
 import { identity, validate } from './manuscripts.ts';
-import { directoryKey, fail, grantTag, hash, selectable, within, type Grant, type LibraryView, type Root } from './library-store.ts';
+import { fail, grantTag, hash, selectable, within, type Grant, type LibraryView, type Root } from './library-store.ts';
 
 export type Input = {
   route: string; sessionId: string; limit?: string; cursor?: string; rootId?: string; folderId?: string;
@@ -40,7 +40,7 @@ function browse(view: LibraryView) {
   let budget = 8192;
   const stamps = new Map<string, string>();
   function children(path: string, expected: string, firstOnly = false) {
-    const directory = pin(view.workspace, view.fd, path);
+    const directory = view.directories.open(path);
     try {
       if (directory.key !== expected) fail(409);
       stamps.set(path, directory.stamp);
@@ -56,7 +56,7 @@ function browse(view: LibraryView) {
           const child = path + '/' + name;
           try { validate(child); }
           catch (error) { if (error instanceof ManuscriptError) continue; throw error; }
-          const key = directoryKey(view.workspace, view.fd, child);
+          const key = view.directories.key(child);
           if (!key) continue;
           result.push({ path: child, key });
           if (firstOnly) break;
@@ -66,7 +66,7 @@ function browse(view: LibraryView) {
     } finally { directory.close(); }
   }
   function verify() {
-    for (const [path, stamp] of stamps) if (inspect(view.workspace, view.fd, path).stamp !== stamp) fail(409);
+    for (const [path, stamp] of stamps) if (view.directories.stat(path).stamp !== stamp) fail(409);
   }
   view.beforeCommit(verify);
   return children;
@@ -76,7 +76,7 @@ export function createManagement() {
   const secret = randomBytes(32).toString('hex');
   const choices = new Map<string, Choice>();
   return (view: LibraryView, input: Input, read: boolean): ActionResult => {
-    const { workspaceId, actorId, session, policy, roots, workspace, fd, grants } = view;
+    const { workspaceId, actorId, session, policy, roots, grants } = view;
     const context = hash(secret, workspaceId, actorId, session, policy, read);
     const listContext = hash(context, grants);
     const { route, rootId, folderId } = input;
@@ -106,7 +106,7 @@ export function createManagement() {
       if (kind === 'folder' && rootId !== choice.rootId) fail(404);
       const root = roots.find(r => r.rootId === choice.rootId) ?? fail(404);
       const { path, key } = choice;
-      if (!within(root.path, path) || directoryKey(workspace, fd, path) !== key) fail(409);
+      if (!within(root.path, path) || view.directories.key(path) !== key) fail(409);
       return { root, path, key };
     }
     if (route === 'roots' || route === 'directories') {
@@ -136,12 +136,12 @@ export function createManagement() {
           fail(404);
         }
         root = roots.filter(r => selectable(r, path)).sort((a, b) => b.path.length - a.path.length)[0] ?? fail(404);
-        key = directoryKey(workspace, fd, path) ?? fail(404);
+        key = view.directories.key(path) ?? fail(404);
       } else {
         ({ root, path, key } = recall('folder', folderId!));
         if (!selectable(root, path)) fail(404);
       }
-      view.beforeCommit(() => { if (directoryKey(workspace, fd, path) !== key) fail(409); });
+      view.beforeCommit(() => { if (view.directories.key(path) !== key) fail(409); });
       const { id, expires } = remember('selection', root, path, key);
       return success({ selectionId: id, expiresAt: new Date(expires).toISOString(), canonicalPath: path,
         recursive: true, offlineAllowed: true, coveredBy: covering(listed, path) });

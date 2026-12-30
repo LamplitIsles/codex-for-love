@@ -258,10 +258,13 @@ the same host permissions remain trusted. No Agent or client can write this
 policy through the library API. This feature does not grant gift permissions.
 
 Partner accepts a symlink to the TOML file. Relative settings still resolve
-from the supplied path. Keep its parent, the startup target's parent and the
-current target's parent outside delegated trees. The server also blocks their
-subdirectories and any ancestor that would include them recursively. Changing
-the target during verification can interrupt delivery even with identical bytes.
+from the supplied path. For each parent directory of the supplied path,
+startup target and current target, Partner rejects overlapping delegations
+only if that parent is strictly inside the workspace. This includes the
+directory itself, its descendants and any ancestor that covers it. A parent
+at or above the workspace does not automatically protect the workspace's
+subtrees. Keep private material outside all delegated trees. Changing the
+target during verification can interrupt delivery even with identical bytes.
 
 The policy file lists all delegations in this state directory. If several
 workspaces use the same state, retain each workspace's entries when editing.

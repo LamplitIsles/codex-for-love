@@ -3,7 +3,7 @@ import { basename, dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { initializeLibrarySchema } from './library-schema.ts';
-import { digest, inspect, ManuscriptError, pin } from './manuscript-files.ts';
+import { digest, directoryAccess, inspect, ManuscriptError, pin, type DirectoryAccess } from './manuscript-files.ts';
 import { identity, staticSources, validate, type Snapshot, type SourceView } from './manuscripts.ts';
 
 export const identifier = z.string().regex(/^[\w-]{1,128}$/u);
@@ -95,23 +95,20 @@ function policies(state: string, workspace: string, workspaceId: string, snapsho
   return roots;
 }
 
-export function directoryKey(workspace: string, fd: number, path: string) {
-  try { return inspect(workspace, fd, path).key; }
-  catch (error) {
-    if (error instanceof ManuscriptError && (error.staleLocation || error.status === 403)) return undefined;
-    throw error;
-  }
+function retire(db: DatabaseSync, workspaceId: string, rootId: string) {
+  db.prepare('UPDATE library_roots SET retired=1 WHERE workspace_id=? AND root_id=?').run(workspaceId, rootId);
+  db.prepare('DELETE FROM library_grants WHERE workspace_id=? AND root_id=?').run(workspaceId, rootId);
 }
 
 export type LibraryView = {
-  db: DatabaseSync; workspace: string; fd: number; workspaceId: string; actorId: string; issuerId: string;
+  db: DatabaseSync; directories: DirectoryAccess; workspaceId: string; actorId: string; issuerId: string;
   beforeCommit: (check: () => void) => void;
   session: string; scope: string; policy: string; roots: Root[]; grants: Grant[]; visible: Grant[];
 };
 
-function grantsFor(db: DatabaseSync, workspaceId: string, actorId: string, workspace: string, fd: number,
+function grantsFor(db: DatabaseSync, workspaceId: string, actorId: string, directories: DirectoryAccess,
   scope: string, roots: Root[], snapshot: Snapshot) {
-  const grants: Grant[] = staticSources(workspace, fd, scope, snapshot.paths).map(({ id, path }) => ({
+  const grants: Grant[] = staticSources(directories, scope, snapshot.paths).map(({ id, path }) => ({
     sourceId: id, path, displayName: basename(path), grantId: 'static-' + id, state: 'active', etag: '"' + hash(id, path) + '"',
   }));
   const rows = db.prepare(`SELECT grant_id,root_id,path,display_name,directory_key,revision FROM library_grants
@@ -123,7 +120,7 @@ function grantsFor(db: DatabaseSync, workspaceId: string, actorId: string, works
     validate(path);
     const key = String(row.directory_key);
     const grantId = String(row.grant_id);
-    const state = directoryKey(workspace, fd, path) === key ? 'active' : 'unavailable';
+    const state = directories.key(path) === key ? 'active' : 'unavailable';
     grants.push({ grantId, path, key, rootId: root.rootId, displayName: String(row.display_name), state,
       sourceId: identity(scope, key), etag: grantTag(grantId, Number(row.revision), state) });
   }
@@ -171,36 +168,45 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
   function observe(root: Directory, snapshot: Snapshot) {
     const all = policies(state, workspace, workspaceId, snapshot);
     const configured = all.filter(item => item.workspaceId === workspaceId);
-    const observed = configured.map(item => ({ item, key: directoryKey(workspace, root.fd, item.path) }));
-    return { all, configured, observed };
+    const directories = directoryAccess(workspace, root.fd);
+    const observed = new Map<Policy, string | undefined>();
+    try {
+      for (const item of configured) observed.set(item, directories.key(item.path));
+    } catch {
+      // Preserve definite observations before the failure. Unvisited roots
+      // have no entry, unlike a path confirmed to be missing.
+      return { all, configured, observed, failed: true };
+    }
+    return { all, configured, observed, failed: false };
   }
 
   // Reconciliation only uses a complete policy and the directory identities
   // captured with it. Never sample the filesystem during savepoint recovery.
   function reconcile(db: DatabaseSync, snapshot: Snapshot, observation: ReturnType<typeof observe>) {
     const { all, configured, observed } = observation;
-    for (const { item, key } of observed) {
+    for (const [item, key] of observed) {
       db.prepare(`INSERT INTO library_roots(workspace_id,root_id,policy_key,directory_key) VALUES(?,?,?,?)
         ON CONFLICT DO NOTHING`).run(workspaceId, item.rootId, hash(item), key ?? '');
     }
     const roots: Root[] = [];
+    const bindings = new Map<string, Binding>();
     const active = db.prepare('SELECT * FROM library_roots WHERE retired=0').all() as Binding[];
     for (const binding of active) {
       // The file is authoritative for every workspace. Only the local
       // descriptor can establish a local directory's identity.
       const item = all.find(p => p.workspaceId === binding.workspace_id && p.rootId === binding.root_id);
       const unchanged = item && hash(item) === binding.policy_key;
-      if (unchanged && binding.workspace_id !== workspaceId) continue;
-      const key = observed.find(entry => entry.item === item)?.key;
+      if (unchanged && !observed.has(item)) continue;
+      const key = item && observed.get(item);
       if (!unchanged || !key || key !== binding.directory_key) {
-        db.prepare('UPDATE library_roots SET retired=1 WHERE workspace_id=? AND root_id=?').run(binding.workspace_id, binding.root_id);
-        db.prepare('DELETE FROM library_grants WHERE workspace_id=? AND root_id=?').run(binding.workspace_id, binding.root_id);
+        retire(db, binding.workspace_id, binding.root_id);
         continue;
       }
+      bindings.set(item.path, binding);
       if (item.managerIds.includes(owner.actorId)) roots.push({ ...item, key,
         canGrant: item.allowOffline && item.readerIds.includes(owner.actorId) });
     }
-    return { roots, policy: hash(configured, roots, snapshot.paths, snapshot.privatePaths) };
+    return { bindings, roots, policy: hash(configured, roots, snapshot.paths, snapshot.privatePaths) };
   }
 
   function run<T>(snapshot: Snapshot, root: Directory, session: string, action: (view: LibraryView) => T, verify: () => void) {
@@ -210,15 +216,35 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('DELETE FROM library_operations WHERE expires_at<=?').run(Date.now());
-      const policy = reconcile(db, snapshot, observe(root, snapshot));
+      const initial = observe(root, snapshot);
+      const { bindings, ...policy } = reconcile(db, snapshot, initial);
       let finalObservation: ReturnType<typeof observe> | undefined;
+      let mismatch: string | undefined;
+      let committed = false;
+      const directories = directoryAccess(workspace, root.fd, (path, key) => {
+        const binding = bindings.get(path);
+        if (!binding || binding.directory_key === key) return;
+        if (!committed) {
+          mismatch = binding.root_id;
+          fail(409);
+        }
+        // A v1 scan can observe the same replacement between its two
+        // synchronous authorization views. The original ID is never reused.
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          retire(db, workspaceId, binding.root_id);
+          db.exec('COMMIT');
+        } finally { if (db.isTransaction) db.exec('ROLLBACK'); }
+        fail(403);
+      });
       db.exec('SAVEPOINT request');
       try {
-        const read = () => grantsFor(db, workspaceId, owner.actorId, workspace, root.fd, scope, policy.roots, snapshot);
+        if (initial.failed) fail();
+        const read = () => grantsFor(db, workspaceId, owner.actorId, directories, scope, policy.roots, snapshot);
         const before = read();
         const guards: (() => void)[] = [];
         const beforeCommit = (check: () => void) => guards.push(check);
-        const result = action({ beforeCommit, db, workspace, workspaceId, fd: root.fd, session, scope, ...owner, ...policy, ...before });
+        const result = action({ beforeCommit, db, directories, workspaceId, session, scope, ...owner, ...policy, ...before });
         const after = read();
         // If TOML was expanded past the combined limit, management must still
         // be able to enumerate and remove grants to recover.
@@ -230,15 +256,18 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
         }
         for (const guard of guards) guard();
         finalObservation = observe(root, snapshot);
+        if (finalObservation.failed) fail();
         if (reconcile(db, snapshot, finalObservation).policy !== policy.policy || !snapshot.current() ||
           inspect(workspace).key !== root.key || databaseKey() !== fileKey) fail(409);
         verify();
         db.exec('COMMIT');
+        committed = true;
         return result;
       } catch (error) {
         db.exec('ROLLBACK TO request');
-        // Keep the initial bindings outside the savepoint. Reapply only a
-        // completed final observation, even if the file has since changed.
+        // Directory opens can detect a changed root before final observation.
+        // Recover both kinds of evidence independently of user mutations.
+        if (mismatch) retire(db, workspaceId, mismatch);
         if (finalObservation) reconcile(db, snapshot, finalObservation);
         db.exec('COMMIT');
         throw error;
@@ -254,6 +283,7 @@ export function createLibraryStore(workspace: string, state: string, owner: Owne
     resolve: (snapshot, root, session) => run(snapshot, root, session, context => {
       if (context.visible.length > 128) fail(413);
       return {
+        directories: context.directories,
         sources: context.visible.map(({ sourceId: id, path }) => ({ id, path })),
         policy: hash(context.policy, context.grants),
       };

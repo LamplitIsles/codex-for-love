@@ -782,3 +782,119 @@ test('missing fd targets at TOML startup cannot be bypassed by later recovery', 
     await v1('sources', 503);
   }, file);
 });
+
+for (const mode of ['after', 'static', 'check', 'selection', 'browse', 'transient', 'metadata']) {
+  test('direct root observation under ' + mode, async t => {
+    const { state, root, other, path, mkdir, policy, create, post, get, selection, toml, v1 } = await fixture(t);
+    policy([root, other]);
+    const stable = await create(root.path + '/冬');
+    const direct = mode === 'after' ? await create(other.path) : undefined;
+    const selectionId = mode === 'selection' ? await selection(other.path) : undefined;
+    if (mode === 'static') toml(['旧源', other.path]);
+    const generation = manuscriptIdentity.generation;
+    let scans = 0;
+    let swapped = false;
+    let observed = false;
+    const probe = t.mock.method(manuscriptIdentity, 'generation', (fd: number) => {
+      const location = readlinkSync('/proc/self/fd/' + fd);
+      if (location === path('旧源') && ++scans === (direct ? 2 : 1)) {
+        if (mode === 'metadata') mkdir(other.path + '/new');
+        else if (mode !== 'transient') {
+          renameSync(path(other.path), path('original'));
+          mkdir(other.path);
+          swapped = true;
+        }
+      }
+      if (scans && location === path(other.path)) {
+        observed = true;
+        if (mode === 'transient') throw new Error('temporary identity lookup failure');
+        // The descriptor is pinned to the replacement. Restore the original
+        // now so a later policy read alone cannot discover the substitution.
+        if (swapped) {
+          rmSync(path(other.path), { recursive: true });
+          renameSync(path('original'), path(other.path));
+          swapped = false;
+        }
+      }
+      return generation(fd);
+    });
+    const key = 'attempt';
+    let status: number;
+    try {
+      if (direct) status = await post(grants + '/' + stable.grantId, { displayName: 'changed' },
+        { method: 'PATCH', match: stable.etag, key, status: 0 });
+      else if (mode === 'selection') status = await post(grants, { selectionId, displayName: 'new', confirmOffline: true }, { key, status: 0 });
+      else if (mode === 'static') status = await get('sources', { status: 0 });
+      else if (mode === 'browse') status = await get('management/directories&rootId=r2', { status: 0 });
+      else status = await post(check, { path: other.path }, { status: 0 });
+    } finally { probe.mock.restore(); }
+    assert.ok(observed);
+    const retained = mode === 'metadata' || mode === 'transient';
+    assert.equal(status, mode === 'metadata' ? 200 : mode === 'transient' ? 503 : 409);
+    const db = new DatabaseSync(join(state, 'library.db'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT retired FROM library_roots WHERE root_id=?').get(other.rootId)?.retired, retained ? 0 : 1);
+      assert.equal(db.prepare('SELECT display_name FROM library_grants WHERE grant_id=?').get(stable.grantId)?.display_name, stable.displayName);
+      assert.equal(db.prepare('SELECT 1 FROM library_operations WHERE operation_id=?').get(key), undefined);
+      if (direct) assert.equal(db.prepare('SELECT 1 FROM library_grants WHERE grant_id=?').get(direct.grantId), undefined);
+    } finally { db.close(); }
+    assert.equal((await get(roots)).roots.some((r: { rootId: string }) => r.rootId === other.rootId), retained);
+    if (direct) await v1('index&sourceId=' + direct.sourceId, 404);
+    if (mode === 'static') assert.equal((await v1()).sources[1].path, other.path);
+  });
+}
+
+test('v1 scan retires a substituted source root between authorization views', async t => {
+  const { other, policy, create, path, mkdir, v1, get, state } = await fixture(t);
+  policy([other]);
+  const source = await create(other.path);
+  const generation = manuscriptIdentity.generation;
+  let staticReads = 0;
+  let replaced = false;
+  let restored = false;
+  const probe = t.mock.method(manuscriptIdentity, 'generation', (fd: number) => {
+    const name = readlinkSync('/proc/self/fd/' + fd);
+    if (name === path('旧源')) staticReads++;
+    // Last workspace check of the initial synchronous authorization view.
+    if (name === path('') && staticReads === 2 && !replaced) {
+      renameSync(path(other.path), path('original'));
+      mkdir(other.path);
+      replaced = true;
+    } else if (name === path(other.path) && replaced && !restored) {
+      rmSync(path(other.path), { recursive: true });
+      renameSync(path('original'), path(other.path));
+      restored = true;
+    }
+    return generation(fd);
+  });
+  try { await v1('index&sourceId=' + source.sourceId, 403); }
+  finally { probe.mock.restore(); }
+  assert.ok(restored);
+  const db = new DatabaseSync(join(state, 'library.db'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT retired FROM library_roots WHERE root_id=?').get(other.rootId)?.retired, 1);
+  } finally { db.close(); }
+  await get(roots, { status: 403 });
+  await v1('index&sourceId=' + source.sourceId, 404);
+});
+
+test('later I/O failure preserves an earlier root mismatch and leaves the unverified root alone', async t => {
+  const { root, other, path, mkdir, policy, get, create, v1 } = await fixture(t);
+  policy([other, root]);
+  const source = await create(other.path);
+  const sibling = await create(root.path + '/冬');
+  renameSync(path(other.path), path('original'));
+  mkdir(other.path);
+  const generation = manuscriptIdentity.generation;
+  const probe = t.mock.method(manuscriptIdentity, 'generation', (fd: number) => {
+    if (readlinkSync('/proc/self/fd/' + fd) === path(root.path)) throw new Error('temporary failure');
+    return generation(fd);
+  });
+  try { await get(roots, { status: 503 }); }
+  finally { probe.mock.restore(); }
+  rmSync(path(other.path), { recursive: true });
+  renameSync(path('original'), path(other.path));
+  await v1('index&sourceId=' + source.sourceId, 404);
+  assert.equal((await v1('index&sourceId=' + sibling.sourceId)).documents.length, 1);
+  assert.deepEqual((await get(roots)).roots.map((item: { rootId: string }) => item.rootId), [root.rootId]);
+});
